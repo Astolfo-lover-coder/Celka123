@@ -1,0 +1,4844 @@
+--!nonstrict
+-- Lumen • a client-side interface kit for Roblox
+-- This file is self-contained. The distribution also includes the ordered source files.
+local UIS = game:GetService("UserInputService")
+local Run = game:GetService("RunService")
+local Tween = game:GetService("TweenService")
+local Http = game:GetService("HttpService")
+local Players = game:GetService("Players")
+local rgb, dim, offset = Color3.fromRGB, UDim2.new, UDim2.fromOffset
+local Library = {
+    Version = "1.0.0",
+    Windows = {},
+    Themes = {},
+    Clipboard = {},
+    Icons = {
+        Close = "IC1",
+        Next = "IN",
+        Back = "IB",
+        Menu = "IM1",
+        More = "IM",
+        Plus = "IP",
+        Check = "IC",
+    },
+    Defaults = {},
+    Components = {},
+}
+local Node, Window = {}, {}
+Node.__index = Node
+Window.__index = Window
+setmetatable(Window, { __index = Node })
+
+local function options(value)
+    if type(value) == "string" then return { Name = value } end
+    return value or {}
+end
+local function safe(fn, ...)
+    if not fn then return true end
+    local ok, result = pcall(fn, ...)
+    if not ok then warn("[Lumen] " .. tostring(result)) end
+    return ok, result
+end
+local function copy(v)
+    if type(v) ~= "table" then return v end
+    local a = {}
+    for k, item in pairs(v) do
+        a[k] = copy(item)
+    end
+    return a
+end
+local function same(a, b)
+    if a == b then return true end
+    if type(a) ~= "table" or type(b) ~= "table" then return false end
+    for k, v in pairs(a) do
+        if not same(v, b[k]) then return false end
+    end
+    for k in pairs(b) do
+        if a[k] == nil then return false end
+    end
+    return true
+end
+local function merge(base, override)
+    local out = table.clone(base)
+    for k, v in pairs(override or {}) do
+        out[k] = v
+    end
+    return out
+end
+local function signal()
+    local records = {}
+    local event = {}
+    function event:Connect(fn)
+        assert(type(fn) == "function", "Expected a listener")
+        local rec = { Connected = true }
+        function rec:Disconnect()
+            records[self] = nil
+            self.Connected = false
+        end
+        records[rec] = fn
+        return rec
+    end
+    function event:Fire(...)
+        for rec, fn in pairs(table.clone(records)) do
+            if rec.Connected then safe(fn, ...) end
+        end
+    end
+    function event:Destroy()
+        for rec in pairs(records) do
+            rec:Disconnect()
+        end
+    end
+    return event
+end
+local function clean(x)
+    if type(x) == "function" then
+        x()
+    elseif typeof(x) == "RBXScriptConnection" or (type(x) == "table" and x.Disconnect) then
+        x:Disconnect()
+    else
+        x:Destroy()
+    end
+end
+function Node:Give(x)
+    assert(x ~= nil, "Expected a resource")
+    if self.Dead then
+        safe(clean, x)
+    else
+        self._tasks[x] = true
+    end
+    return x
+end
+function Node:On(event, fn)
+    return self:Give(event:Connect(fn))
+end
+local function scope(parent, proto)
+    local s = setmetatable({ _tasks = {}, _children = {}, Parent = parent, Dead = false }, proto or Node)
+    if parent then
+        s.Window = parent.Window
+        parent._children[s] = true
+    end
+    return s
+end
+function Node:ChildScope()
+    assert(not self.Dead, "Owner was destroyed")
+    return scope(self)
+end
+function Node:Destroy()
+    if self.Dead then return end
+    self.Dead = true
+    local w = self.Window
+    if self.Parent then self.Parent._children[self] = nil end
+    if self.Id then w.Components[self.Id] = nil end
+    if w._capture and w._capture.owner == self then w._capture = nil end
+    if w._menuTarget == self or w._tipTarget == self then w:_dismissOverlay() end
+    for child in pairs(table.clone(self._children)) do
+        child:Destroy()
+    end
+    for x in pairs(self._tasks) do
+        self._tasks[x] = nil
+        safe(clean, x)
+    end
+    if self.Changed then self.Changed:Destroy() end
+    if self.Root then self.Root:Destroy() end
+    if self == w then
+        local i = table.find(Library.Windows, w)
+        if i then table.remove(Library.Windows, i) end
+        if not w._guiDestroying then w.Gui:Destroy() end
+    end
+end
+function Node:After(seconds, fn)
+    local job
+    local function cancel()
+        if job then task.cancel(job) end
+        self._tasks[cancel] = nil
+        job = nil
+    end
+    if not self.Dead then
+        self:Give(cancel)
+        job = task.delay(math.max(0, seconds), function()
+            self._tasks[cancel] = nil
+            job = nil
+            if not self.Dead then safe(fn) end
+        end)
+    end
+    return cancel
+end
+
+-- An idle library owns no rendering connection. Jobs can remove themselves mid-frame.
+local frames, queued, renderConnection, ticking = {}, {}, nil, false
+local function stopWhenIdle()
+    if not ticking and not next(frames) and not next(queued) and renderConnection then
+        renderConnection:Disconnect()
+        renderConnection = nil
+    end
+end
+function Node:Every(fn)
+    local function stop()
+        self._tasks[stop] = nil
+        frames[stop], queued[stop] = nil, nil
+        stopWhenIdle()
+    end
+    if self.Dead then return stop end
+    if ticking then
+        queued[stop] = fn
+    else
+        frames[stop] = fn
+    end
+    self:Give(stop)
+    if not renderConnection then
+        renderConnection = Run.RenderStepped:Connect(function(delta)
+            ticking = true
+            for remove, job in pairs(frames) do
+                local ok, result = safe(job, delta)
+                if not ok or result == false then remove() end
+            end
+            ticking = false
+            for remove, job in pairs(queued) do
+                frames[remove], queued[remove] = job, nil
+            end
+            stopWhenIdle()
+        end)
+    end
+    return stop
+end
+Library.Presets = {
+    Smooth = { Enum.EasingStyle.Quint, Enum.EasingDirection.Out },
+    Soft = { Enum.EasingStyle.Sine, Enum.EasingDirection.InOut },
+    Pop = { Enum.EasingStyle.Back, Enum.EasingDirection.Out },
+    Linear = { Enum.EasingStyle.Linear, Enum.EasingDirection.In },
+    Quick = { Enum.EasingStyle.Quad, Enum.EasingDirection.Out },
+}
+local tracks = setmetatable({}, { __mode = "k" })
+local function animate(owner, instance, props, seconds, easing, initial, spring)
+    local w = owner.Window
+    local preset = Library.Presets[easing or (owner.Options and owner.Options.Easing) or w.Easing]
+        or Library.Presets.Smooth
+    if type(easing) == "table" then preset = easing end
+    local duration = math.max(0, seconds or (owner.Options and owner.Options.Duration) or w.Duration)
+        / w.AnimationSpeed
+    local stops = {}
+    for key, target in pairs(props) do
+        if owner.Dead then break end
+        local active = tracks[instance] or {}
+        tracks[instance] = active
+        if active[key] then active[key]() end
+        local start = instance[key]
+        if initial or duration <= 0 or w.ReduceMotion then
+            instance[key] = target
+        elseif start ~= target then
+            local tween, connection, halt
+            local function stop()
+                if connection then connection:Disconnect() end
+                if tween then
+                    tween:Cancel()
+                    tween:Destroy()
+                end
+                if halt then halt() end
+                if active[key] == stop then active[key] = nil end
+                owner._tasks[stop] = nil
+                connection, tween, halt = nil, nil, nil
+            end
+            owner:Give(stop)
+            table.insert(stops, stop)
+            active[key] = stop
+            if spring then
+                local elapsed = 0
+                halt = owner:Every(function(dt)
+                    elapsed += dt * spring * w.AnimationSpeed
+                    local t = elapsed
+                    if t >= 9 then
+                        instance[key] = target
+                        stop()
+                        return false
+                    end
+                    local p = 1 - math.exp(-t) * (math.cos(t * 1.3) + math.sin(t * 1.3) / 1.3)
+                    if type(start) == "number" then
+                        instance[key] = start + (target - start) * p
+                    else
+                        instance[key] = start:Lerp(target, p)
+                    end
+                    return true
+                end)
+            else
+                tween = Tween:Create(instance, TweenInfo.new(duration, preset[1], preset[2]), { [key] = target })
+                connection = tween.Completed:Connect(stop)
+                tween:Play()
+            end
+        end
+    end
+    return function()
+        for _, cancel in ipairs(stops) do
+            cancel()
+        end
+    end
+end
+function Node:Animate(gui, props, seconds, preset, initial)
+    return animate(self, gui, props, seconds, preset, initial)
+end
+function Node:Spring(gui, props, speed)
+    return animate(self, gui, props, nil, nil, false, math.max(0.1, speed or 17))
+end
+function Node:Paint(fn)
+    local w = self.Window
+    local function remove()
+        w._painters[remove] = nil
+        self._tasks[remove] = nil
+    end
+    if not self.Dead then
+        self:Give(remove)
+        w._painters[remove] = fn
+        fn(w.Theme, true)
+    end
+    return remove
+end
+local function bind(c, object, property, key)
+    return c:Paint(function(theme, initial)
+        c:Animate(object, { [property] = theme[key] }, nil, "Soft", initial)
+    end)
+end
+-- Explicit creation order also works for parents without a layout.
+local function new(kind, parent, props)
+    local gui = Instance.new(kind)
+    if gui:IsA("GuiObject") then
+        gui.BorderSizePixel = 0
+        if parent and not (props and props.LayoutOrder) then gui.LayoutOrder = #parent:GetChildren() + 1 end
+    end
+    for k, v in pairs(props or {}) do
+        gui[k] = v
+    end
+    gui.Parent = parent
+    return gui
+end
+local function round(gui, r)
+    return new("UICorner", gui, { CornerRadius = UDim.new(0, r) })
+end
+local function stroke(c, gui, key, transparency)
+    local border =
+        new("UIStroke", gui, { ApplyStrokeMode = Enum.ApplyStrokeMode.Border, Transparency = transparency or 0 })
+    bind(c, border, "Color", key or "Border")
+    return border
+end
+local function pad(gui, x, y)
+    new("UIPadding", gui, {
+        PaddingLeft = UDim.new(0, x),
+        PaddingRight = UDim.new(0, x),
+        PaddingTop = UDim.new(0, y or x),
+        PaddingBottom = UDim.new(0, y or x),
+    })
+end
+local function list(gui, gap, horizontal)
+    return new("UIListLayout", gui, {
+        SortOrder = Enum.SortOrder.LayoutOrder,
+        Padding = UDim.new(0, gap),
+        FillDirection = horizontal and Enum.FillDirection.Horizontal or Enum.FillDirection.Vertical,
+    })
+end
+local function frame(parent, height, props)
+    return new("Frame", parent, merge({ BackgroundTransparency = 1, Size = dim(1, 0, 0, height) }, props))
+end
+local function stack(parent, gap)
+    local root = frame(parent, 0, { AutomaticSize = Enum.AutomaticSize.Y })
+    list(root, gap or 4)
+    return root
+end
+local function box(c, parent, height, props)
+    local gui = frame(parent, height, merge({ BackgroundTransparency = 0 }, props))
+    round(gui, c.Window.Radius)
+    if not (props and props.BackgroundColor3) then bind(c, gui, "BackgroundColor3", "Surface") end
+    return gui
+end
+local function label(c, parent, text, props)
+    local w = c.Window
+    local gui = new(
+        "TextLabel",
+        parent,
+        merge({
+            BackgroundTransparency = 1,
+            Size = dim(1, 0, 1, 0),
+            TextXAlignment = Enum.TextXAlignment.Left,
+            TextTruncate = Enum.TextTruncate.AtEnd,
+            Text = text or "",
+            Font = w.Font,
+            TextSize = w.TextSize,
+        }, props)
+    )
+    if not (props and props.TextColor3) then bind(c, gui, "TextColor3", "Text") end
+    return gui
+end
+local function button(c, parent, height, props)
+    local w = c.Window
+    local gui = new(
+        "TextButton",
+        parent,
+        merge({
+            Size = dim(1, 0, 0, height),
+            AutoButtonColor = false,
+            Text = "",
+            Font = w.Bold,
+            TextSize = w.TextSize,
+            TextTruncate = Enum.TextTruncate.AtEnd,
+        }, props)
+    )
+    round(gui, w.Radius)
+    if not (props and props.TextColor3) then bind(c, gui, "TextColor3", "Text") end
+    if not (props and props.BackgroundColor3) then
+        local hovering = false
+        local function paint(t, init)
+            c:Animate(gui, { BackgroundColor3 = hovering and t.Hover or t.Surface }, nil, nil, init)
+        end
+        c:Paint(paint)
+        c:Hover(gui, function(on)
+            hovering = on
+            paint(w.Theme)
+        end)
+    end
+    return gui
+end
+local function field(c, parent, props)
+    local w = c.Window
+    local gui = new(
+        "TextBox",
+        parent,
+        merge({
+            Size = dim(1, 0, 1, 0),
+            Text = "",
+            Font = w.Font,
+            TextSize = w.TextSize,
+            TextXAlignment = Enum.TextXAlignment.Left,
+            ClearTextOnFocus = false,
+        }, props)
+    )
+    round(gui, w.Radius)
+    pad(gui, 6, 0)
+    for k, key in pairs({ BackgroundColor3 = "Secondary", TextColor3 = "Text", PlaceholderColor3 = "Muted" }) do
+        if not (props and props[k]) then bind(c, gui, k, key) end
+    end
+    return gui
+end
+
+function Node:PixelScale()
+    local p = self
+    while p do
+        if p.Kind == "Panel" or p.Kind == "Notification" then return 1 end
+        p = p.Parent
+    end
+    return self.Window.Scale
+end
+local function component(parent, kind, opt, fallback, normalizer)
+    assert(not parent.Dead, "Owner was destroyed")
+    local w = parent.Window
+    local name = opt.Name or kind
+    local base = (parent.Id or "") .. "/" .. kind .. "/" .. name
+    local id = opt.Id or base
+    local n = 1
+    if not opt.Id then
+        while w.Components[id] do
+            n += 1
+            id = base .. "#" .. n
+        end
+    end
+    assert(type(id) == "string" and id ~= "" and not w.Components[id], "Invalid or duplicate ID " .. tostring(id))
+    local initial = opt.Default
+    if initial == nil then initial = fallback end
+    if normalizer then initial = normalizer(initial) end
+    local c = scope(parent)
+    c.Id, c.Kind, c.Name, c.Options = id, kind, name, opt
+    c._validator = normalizer
+    c.Value, c.Default = copy(initial), copy(initial)
+    c.Callback, c.Changed = opt.Callback, signal()
+    c.Disabled, c.Visible = opt.Disabled == true, opt.Visible ~= false
+    c.Persistent, c.Searchable = opt.Persistent ~= false, opt.SearchableComponent ~= false
+    c.Root = stack(parent.Body, 4)
+    c.Root.Name = name
+    c.Root.Visible = c.Visible
+    c.Root.Interactable = not c.Disabled
+    w._order += 1
+    c.Order = w._order
+    c.Root.LayoutOrder = opt.LayoutOrder or c.Order
+    c.Body = c.Root
+    w.Components[id] = c
+    return c
+end
+function Node:_normalize(value)
+    if self._validator then return self._validator(value) end
+    return value
+end
+function Node:Get()
+    return copy(self.Value)
+end
+function Node:Emit(...)
+    if self.Dead then return end
+    self.Changed:Fire(...)
+    if not self.Dead then safe(self.Callback, ...) end
+end
+function Node:Set(value, silent)
+    if self.Dead then return false, "Control was destroyed" end
+    local ok, result = pcall(self._normalize, self, value)
+    if not ok then return false, tostring(result) end
+    if same(result, self.Value) then return true end
+    local old = self.Value
+    self.Value = copy(result)
+    if self.Render then
+        local painted, err = pcall(self.Render, self.Value, false)
+        if not painted then
+            self.Value = old
+            safe(self.Render, old, true)
+            return false, tostring(err)
+        end
+    end
+    if not silent then self:Emit(self:Get(), self) end
+    return true
+end
+function Node:Reset(silent)
+    return self:Set(copy(self.Default), silent)
+end
+function Node:IsDisabled()
+    return self.Dead or self.Disabled == true or (self.Parent ~= nil and self.Parent:IsDisabled())
+end
+function Node:SetVisible(on)
+    if self.Dead then return end
+    self.Visible = on == true
+    self.Root.Visible = self.Visible
+    if self.Kind == "Category" then self.Window:_layout() end
+end
+local function refreshDisabled(c)
+    if c._refreshKey then c:_refreshKey() end
+    if c._disableLine then c._disableLine.Enabled = c.Disabled end
+    for child in pairs(c._children) do
+        refreshDisabled(child)
+    end
+end
+function Node:SetDisabled(on)
+    if self.Dead then return end
+    self.Disabled = on == true
+    self.Root.Interactable = not self.Disabled
+    if self.Disabled and not self._disableLine then
+        self._disableLine = stroke(self, self.Root, "Disabled", 0.35)
+    end
+    refreshDisabled(self)
+end
+local function condition(c, key, source, test, setter)
+    if c[key] then
+        c[key]:Disconnect()
+        c._tasks[c[key]] = nil
+    end
+    local function update()
+        if not c.Dead then setter(c, not not test(source:Get(), source)) end
+    end
+    c[key] = c:On(source.Changed, update)
+    update()
+    return c
+end
+function Node:VisibleWhen(source, test)
+    return condition(self, "_vis", source, test or function(v)
+        return v
+    end, self.SetVisible)
+end
+function Node:DisabledWhen(source, test)
+    return condition(self, "_dis", source, test or function(v)
+        return v
+    end, self.SetDisabled)
+end
+function Node:Link(other)
+    local busy = false
+    local function send(target, v)
+        if busy or target.Dead then return end
+        busy = true
+        local ok, err = target:Set(v)
+        busy = false
+        if not ok then warn("[Lumen] Link failed: " .. tostring(err)) end
+    end
+    local a = self.Changed:Connect(function(v)
+        send(other, v)
+    end)
+    local b = other.Changed:Connect(function(v)
+        send(self, v)
+    end)
+    local function unlink()
+        a:Disconnect()
+        b:Disconnect()
+        self._tasks[unlink], other._tasks[unlink] = nil, nil
+    end
+    self:Give(unlink)
+    other:Give(unlink)
+    send(other, self:Get())
+    return unlink
+end
+function Node:MoveBefore(other)
+    assert(self.Parent == other.Parent and self.Root.Parent == other.Root.Parent, "Move within one container")
+    if self == other then return end
+    local siblings = {}
+    for c in pairs(self.Parent._children) do
+        if c ~= self and c.Root and c.Root.Parent == other.Root.Parent then table.insert(siblings, c) end
+    end
+    table.sort(siblings, function(a, b)
+        return a.Root.LayoutOrder < b.Root.LayoutOrder
+    end)
+    table.insert(siblings, table.find(siblings, other), self)
+    for i, c in ipairs(siblings) do
+        c.Root.LayoutOrder = i
+    end
+end
+local function finish(c)
+    if c.Render then c.Render(c.Value, true) end
+    if c.Disabled then c:SetDisabled(true) end
+    if c.Options.Tooltip then c:SetTooltip(c.Options.Tooltip) end
+    if c.Options.Context then c:SetContext(c.Options.Context) end
+    return c
+end
+function Library:RegisterIcon(name, icon)
+    assert(type(icon) == "string" or type(icon) == "number", "Expected asset ID, URI or text")
+    self.Icons[name] = icon
+end
+function Library:RegisterComponent(kind, factory)
+    assert(
+        type(kind) == "string" and not Node["Add" .. kind] and type(factory) == "function",
+        "Invalid custom component"
+    )
+    self.Components[kind] = factory
+end
+function Node:Add(kind, opt)
+    opt = options(opt)
+    local custom = Library.Components[kind]
+    if custom then
+        local c = component(self, kind, opt, opt.Default, opt.Normalize)
+        local ok, result = pcall(function()
+            local render = custom(c, c.Body, opt)
+            if render then c.Render = render end
+            return finish(c)
+        end)
+        if not ok then
+            c:Destroy()
+            error(result, 2)
+        end
+        return result
+    end
+    local constructor = Node["Add" .. kind]
+    assert(constructor and kind ~= "Items", "Unknown component " .. tostring(kind))
+    return constructor(self, opt)
+end
+
+-- Fold owns exactly one measurement listener, even when retargeted in mid-transition.
+function Node:Fold(host, inner, open, instant)
+    self._folds = self._folds or {}
+    local state = self._folds[host]
+    if not state then
+        state = {}
+        self._folds[host] = state
+        host.ClipsDescendants = true
+        self:On(inner:GetPropertyChangedSignal("AbsoluteSize"), function()
+            if state.open and not self.Dead then
+                local height = math.ceil(inner.AbsoluteSize.Y / self:PixelScale())
+                self:Animate(host, { Size = dim(1, 0, 0, height) }, nil, nil, not state.animating)
+            end
+        end)
+    end
+    if state.cancel then state.cancel() end
+    state.open = open
+    state.animating = not instant
+    if open then host.Visible = true end
+    local height = open and math.ceil(inner.AbsoluteSize.Y / self:PixelScale()) or 0
+    self:Animate(host, { Size = dim(1, 0, 0, height) }, nil, nil, instant)
+    local function done()
+        host.Visible = open
+        state.animating = false
+        state.cancel = nil
+    end
+    if instant or self.Window.ReduceMotion then
+        done()
+    else
+        state.cancel =
+            self:After((self.Options.Duration or self.Window.Duration) / self.Window.AnimationSpeed, done)
+    end
+end
+
+-- Pulse a small number of rings outside an element that has no layout of its own.
+function Node:Glow(gui, color, seconds, easing)
+    if self.Dead or self.Window.ReduceMotion then
+        return function() end
+    end
+    local s = self:ChildScope()
+    local duration = seconds or 0.46
+    local pulse = s:Give(frame(gui, 0, { Name = "Glow", Size = dim(1, 0, 1, 0) }))
+    for i = 1, 3 do
+        local layer = frame(pulse, 0, { Size = dim(1, 0, 1, 0) })
+        round(layer, self.Window.Radius)
+        local rim = new(
+            "UIStroke",
+            layer,
+            { Color = color or self.Window.Theme.Accent, Thickness = 2 * i, Transparency = 0.53 + 0.135 * i }
+        )
+        s:Animate(rim, { Transparency = 1 }, duration, easing or "Soft")
+    end
+    s:After(duration / self.Window.AnimationSpeed + 0.04, function()
+        s:Destroy()
+    end)
+    return function()
+        s:Destroy()
+    end
+end
+
+local function mouseOrTouch(input)
+    return input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch
+end
+local function point(input)
+    return Vector2.new(input.Position.X, input.Position.Y)
+end
+local function inside(gui, p)
+    local delta = p - gui.AbsolutePosition
+    return delta.X >= 0 and delta.Y >= 0 and delta.X <= gui.AbsoluteSize.X and delta.Y <= gui.AbsoluteSize.Y
+end
+function Node:Click(gui, fn, ripple)
+    return self:On(gui.Activated, function(input, count)
+        if self:IsDisabled() then return end
+        if ripple and not self.Window.ReduceMotion then
+            local s = self:ChildScope()
+            local cover = frame(gui, 0, { Size = dim(1, 0, 1, 0), ClipsDescendants = true, ZIndex = 10 })
+            s:Give(cover)
+            local pos = Vector2.new(0.5, 0.5)
+            local size = gui.AbsoluteSize
+            if input and mouseOrTouch(input) and size.X > 0 and size.Y > 0 then
+                local rel = point(input) - gui.AbsolutePosition
+                pos = Vector2.new(rel.X / size.X, rel.Y / size.Y)
+            end
+            local ring = frame(
+                cover,
+                0,
+                {
+                    BackgroundTransparency = 0.69,
+                    BackgroundColor3 = rgb(255, 255, 255),
+                    Position = dim(pos.X, 0, pos.Y, 0),
+                    AnchorPoint = Vector2.new(0.5, 0.5),
+                    Size = offset(2, 2),
+                }
+            )
+            round(ring, 1000)
+            local diameter = math.max(size.X, size.Y) * 2.2 / self:PixelScale()
+            s:Animate(ring, { Size = offset(diameter, diameter), BackgroundTransparency = 1 }, 0.36, "Quick")
+            s:After(0.38 / self.Window.AnimationSpeed, function()
+                s:Destroy()
+            end)
+        end
+        safe(fn, input, count)
+    end)
+end
+function Node:Hover(gui, fn)
+    self:On(gui.MouseEnter, function()
+        if not self:IsDisabled() then safe(fn, true) end
+    end)
+    self:On(gui.MouseLeave, function()
+        if not self.Dead then safe(fn, false) end
+    end)
+end
+function Node:Drag(gui, move, done)
+    local w = self.Window
+    gui.Active = true
+    self:On(gui.InputBegan, function(input)
+        if self:IsDisabled() or not mouseOrTouch(input) then return end
+        if w._drag then return end
+        local held = {}
+        local paused = {}
+        if input.UserInputType == Enum.UserInputType.Touch then
+            local ancestor = gui.Parent
+            while ancestor and ancestor ~= w.Gui do
+                if ancestor:IsA("ScrollingFrame") and ancestor.ScrollingEnabled then
+                    table.insert(paused, ancestor)
+                    ancestor.ScrollingEnabled = false
+                end
+                ancestor = ancestor.Parent
+            end
+        end
+        local function stop(cancelled)
+            if w._drag ~= held then return end
+            self._tasks[stop] = nil
+            w._drag = nil
+            for _, pane in ipairs(paused) do
+                if pane.Parent then pane.ScrollingEnabled = true end
+            end
+            if done then safe(done, cancelled == true) end
+        end
+        held.input, held.stop, held.owner = input, stop, self
+        held.move = function(nextInput)
+            if self:IsDisabled() then
+                stop(true)
+                return
+            end
+            safe(move, point(nextInput), false, nextInput)
+        end
+        w._drag = held
+        self:Give(stop)
+        safe(move, point(input), true, input)
+    end)
+end
+function Window:WatchKeys(fn)
+    self._keys[fn] = true
+    return function()
+        self._keys[fn] = nil
+    end
+end
+function Window:CancelCapture(c)
+    if self._capture and (not c or c == self._capture.owner) then
+        local request = self._capture
+        self._capture = nil
+        safe(request.fn, nil)
+    end
+end
+function Window:CaptureKey(c, fn)
+    self:CancelCapture()
+    self._capture = { owner = c, fn = fn }
+end
+local function inputs(w)
+    local function broadcast(input, down, processed)
+        for fn in pairs(w._keys) do
+            safe(fn, input, down, processed)
+        end
+    end
+    w:On(UIS.InputBegan, function(input, processed)
+        local kind = input.UserInputType
+        if w._menu and mouseOrTouch(input) and not inside(w._menu, point(input)) then w:_dismissOverlay() end
+        if
+            kind ~= Enum.UserInputType.Keyboard
+            and kind ~= Enum.UserInputType.MouseButton1
+            and kind ~= Enum.UserInputType.MouseButton2
+            and kind ~= Enum.UserInputType.MouseButton3
+        then
+            return
+        end
+        if UIS:GetFocusedTextBox() then return end
+        if w._capture then
+            local req = w._capture
+            w._capture = nil
+            safe(req.fn, input)
+            return
+        end
+        if not processed and w.ToggleKey and input.KeyCode == w.ToggleKey then
+            w:Toggle()
+            return
+        end
+        if w._menu and input.KeyCode == Enum.KeyCode.Escape then w:_dismissOverlay() end
+        broadcast(input, true, processed)
+    end)
+    w:On(UIS.InputChanged, function(input)
+        local d = w._drag
+        if
+            d
+            and (
+                input == d.input
+                or (
+                    d.input.UserInputType == Enum.UserInputType.MouseButton1
+                    and input.UserInputType == Enum.UserInputType.MouseMovement
+                )
+            )
+        then
+            d.move(input)
+        end
+    end)
+    w:On(UIS.InputEnded, function(input, processed)
+        local d = w._drag
+        if
+            d
+            and (
+                input == d.input
+                or (
+                    input.UserInputType == Enum.UserInputType.MouseButton1
+                    and input.UserInputType == d.input.UserInputType
+                )
+            )
+        then
+            d.stop()
+        end
+        broadcast(input, false, processed)
+    end)
+    w:On(UIS.WindowFocusReleased, function()
+        if w._drag then w._drag.stop(true) end
+        w:CancelCapture()
+        broadcast(nil, false, false)
+    end)
+end
+
+-- A palette is complete after registration. Unspecified roles inherit from Azure.
+do
+    local base = {
+        Accent = rgb(54, 117, 242),
+        Background = rgb(16, 18, 24),
+        Secondary = rgb(22, 25, 33),
+        Surface = rgb(31, 35, 46),
+        Hover = rgb(42, 48, 63),
+        Border = rgb(55, 61, 78),
+        Text = rgb(241, 245, 255),
+        Muted = rgb(166, 179, 204),
+        Disabled = rgb(108, 119, 140),
+        OnAccent = rgb(255, 255, 255),
+        Success = rgb(74, 220, 160),
+        Warning = rgb(255, 190, 93),
+        Error = rgb(255, 105, 122),
+    }
+    Library.ThemeNames = {}
+    function Library:RegisterTheme(name, roles, style)
+        assert(type(name) == "string" and #name > 0, "Expected a name")
+        local palette = merge(base, roles)
+        for key in pairs(base) do
+            assert(typeof(palette[key]) == "Color3", "Expected Color3 for " .. key)
+        end
+        palette.Sweep = merge({ Speed = 0.32, Intensity = 0.28, Direction = 24 }, style)
+        for key, limits in pairs({ Speed = { 0.05, 8 }, Intensity = { 0, 1 }, Direction = { 0, 360 } }) do
+            local n = palette.Sweep[key]
+            assert(type(n) == "number" and n >= limits[1] and n <= limits[2], "Invalid " .. key)
+        end
+        if not self.Themes[name] then table.insert(self.ThemeNames, name) end
+        self.Themes[name] = palette
+        for _, w in ipairs(self.Windows) do
+            if w.ThemeName == name then w:SetTheme(name) end
+            w.ThemesChanged:Fire()
+        end
+    end
+    Library:RegisterTheme("Azure", {})
+    Library:RegisterTheme("Purple", {
+        Accent = rgb(137, 89, 235),
+        Background = rgb(20, 17, 29),
+        Secondary = rgb(28, 23, 40),
+        Surface = rgb(40, 32, 55),
+        Hover = rgb(55, 44, 77),
+        Border = rgb(74, 60, 94),
+        Muted = rgb(187, 173, 212),
+    }, { Speed = 0.24, Intensity = 0.31, Direction = 147 })
+    Library:RegisterTheme("Mint", {
+        Accent = rgb(66, 222, 177),
+        Background = rgb(12, 23, 25),
+        Secondary = rgb(16, 32, 35),
+        Surface = rgb(24, 44, 46),
+        Hover = rgb(33, 58, 61),
+        Border = rgb(46, 77, 79),
+        Text = rgb(225, 250, 246),
+        Muted = rgb(154, 193, 187),
+        OnAccent = rgb(8, 36, 35),
+    }, { Speed = 0.28, Intensity = 0.19, Direction = 345 })
+    Library:RegisterTheme("Rose", {
+        Accent = rgb(252, 113, 152),
+        Background = rgb(28, 16, 23),
+        Secondary = rgb(36, 22, 32),
+        Surface = rgb(52, 31, 43),
+        Hover = rgb(72, 42, 60),
+        Border = rgb(96, 60, 79),
+        Text = rgb(255, 243, 248),
+        Muted = rgb(211, 167, 191),
+        OnAccent = rgb(51, 12, 30),
+    }, { Speed = 0.38, Intensity = 0.24, Direction = 196 })
+    Library:RegisterTheme("Amber", {
+        Accent = rgb(248, 178, 75),
+        Background = rgb(25, 21, 16),
+        Secondary = rgb(33, 28, 22),
+        Surface = rgb(46, 39, 31),
+        Hover = rgb(64, 54, 44),
+        Border = rgb(82, 70, 57),
+        Text = rgb(255, 247, 234),
+        Muted = rgb(202, 185, 157),
+        OnAccent = rgb(48, 29, 5),
+    }, { Speed = 0.18, Intensity = 0.35, Direction = 68 })
+end
+function Library:Configure(settings)
+    self.Defaults = merge(self.Defaults, settings)
+end
+function Window:_sweep()
+    if self._stopSweep then
+        self._stopSweep()
+        self._stopSweep = nil
+    end
+    local style = self.Shimmer
+    local enabled = style.Enabled and not self.ReduceMotion and style.Intensity > 0
+    local function set(g)
+        local tone = 1 - style.Intensity * 0.72
+        local dark = Color3.new(tone, tone, tone)
+        g.Enabled = enabled
+        g.Rotation = style.Direction
+        g.Color = ColorSequence.new({
+            ColorSequenceKeypoint.new(0, dark),
+            ColorSequenceKeypoint.new(0.3, dark),
+            ColorSequenceKeypoint.new(0.5, rgb(255, 255, 255)),
+            ColorSequenceKeypoint.new(0.7, dark),
+            ColorSequenceKeypoint.new(1, dark),
+        })
+        g.Offset = Vector2.new(-1, 0)
+    end
+    self._applySweep = set
+    for g in pairs(self._gradients) do
+        set(g)
+    end
+    if not enabled or not self.Visible or not next(self._gradients) then return end
+    local elapsed, accum = 0, 0
+    local angle = math.rad(style.Direction)
+    local vec = Vector2.new(math.cos(angle), math.sin(angle))
+    self._stopSweep = self:Every(function(dt)
+        accum += dt
+        if accum < 1 / 30 then return end
+        elapsed += accum * style.Speed * self.AnimationSpeed
+        accum = 0
+        local finished = not style.Loop and elapsed >= 1
+        local pos = vec * (finished and 1 or 2 * (elapsed % 1) - 1)
+        for g in pairs(self._gradients) do
+            if g.Parent and g.Parent.BackgroundTransparency < 1 then g.Offset = pos end
+        end
+        if finished then
+            self._stopSweep = nil
+            return false
+        end
+        return true
+    end)
+end
+function Node:Accent(gui, color)
+    local w = self.Window
+    if color then
+        gui.BackgroundColor3 = color
+    else
+        bind(self, gui, "BackgroundColor3", "Accent")
+    end
+    local g = new("UIGradient", gui)
+    local first = not next(w._gradients)
+    w._gradients[g] = true
+    if not w._applySweep or first and w.Visible then
+        w:_sweep()
+    else
+        w._applySweep(g)
+    end
+    self:Give(function()
+        w._gradients[g] = nil
+        if not next(w._gradients) and w._stopSweep then
+            w._stopSweep()
+            w._stopSweep = nil
+        end
+    end)
+    return g
+end
+function Window:SetTheme(name)
+    local t = Library.Themes[name]
+    if not t or self.Dead then return false, "Unknown theme" end
+    self.Theme, self.ThemeName = t, name
+    self.Shimmer = merge(self.Shimmer, t.Sweep)
+    for _, paint in pairs(self._painters) do
+        safe(paint, t, false)
+    end
+    self:_sweep()
+    self.StyleChanged:Fire(name, self.Shimmer)
+    return true
+end
+function Window:SetShimmer(opt)
+    if type(opt) == "boolean" then opt = { Enabled = opt } end
+    if self.Dead or type(opt) ~= "table" then return false, "Expected shimmer settings" end
+    local values = merge(self.Shimmer, opt)
+    for key, limits in pairs({ Speed = { 0.05, 8 }, Intensity = { 0, 1 }, Direction = { 0, 360 } }) do
+        local v = values[key]
+        if type(v) ~= "number" or not (v >= limits[1] and v <= limits[2]) then return false, "Invalid " .. key end
+    end
+    if type(values.Enabled) ~= "boolean" or type(values.Loop) ~= "boolean" then
+        return false, "Invalid shimmer flag"
+    end
+    self.Shimmer = values
+    self:_sweep()
+    self.StyleChanged:Fire(self.ThemeName, values)
+    return true
+end
+function Window:SetMotion(reduced)
+    self.ReduceMotion = reduced == true
+    self:_sweep()
+end
+function Window:SetAnimationSpeed(n)
+    assert(type(n) == "number" and n >= 0.1 and n <= 8, "Expected speed from 0.1 through 8")
+    self.AnimationSpeed = n
+end
+
+-- Navigation, surfaces and window chrome.
+local function surface(c, parent, props)
+    local w = c.Window
+    local p = new("Frame", parent, merge({ BackgroundTransparency = w.Transparency }, props))
+    round(p, w.Radius + 3)
+    bind(c, p, "BackgroundColor3", "Background")
+    if w.Options.Borders ~= false then stroke(c, p, "Border", 0.2) end
+    if w.Options.Shadows ~= false then
+        for i = 1, 3 do
+            new("UIStroke", p, { Color = rgb(0, 0, 0), Thickness = i * 2, Transparency = 0.85 + i * 0.036 })
+        end
+    end
+    return p
+end
+local function scroll(c, parent, top, bottom)
+    local pane = new("ScrollingFrame", parent, {
+        Name = "Scroll",
+        Position = offset(4, top),
+        Size = dim(1, -8, 1, -top - (bottom or 6)),
+        BackgroundTransparency = 1,
+        ScrollBarThickness = c.Window.Touch and 4 or 2,
+        ScrollingDirection = Enum.ScrollingDirection.Y,
+        CanvasSize = offset(0, 0),
+        AutomaticCanvasSize = Enum.AutomaticSize.Y,
+        Active = true,
+        ClipsDescendants = true,
+    })
+    bind(c, pane, "ScrollBarImageColor3", "Border")
+    local content = stack(pane, c.Window.Gap)
+    pad(content, 5, 4)
+    return pane, content
+end
+local function icon(c, parent, text)
+    local b = button(
+        c,
+        parent,
+        c.Window.Row,
+        {
+            Text = text,
+            TextSize = c.Window.TextSize + 5,
+            Size = offset(c.Window.Row, c.Window.Row),
+            BackgroundTransparency = 0.37,
+        }
+    )
+    return b
+end
+local function clampPoint(p, area, size)
+    return Vector2.new(
+        math.clamp(p.X, 0, math.max(0, area.X - size.X)),
+        math.clamp(p.Y, 0, math.max(0, area.Y - size.Y))
+    )
+end
+local function screen(w)
+    return w.Layer.AbsoluteSize
+end
+local function positionFor(w)
+    local area = screen(w)
+    local size = w._size
+    local desired = w._position or (area - size) * 0.5
+    local pos = clampPoint(desired, area, size)
+    return Vector2.new(math.floor(pos.X), math.floor(pos.Y))
+end
+local function navigation(w)
+    local cats = {}
+    for _, c in ipairs(w.Categories) do
+        if not c.Dead and c.Visible and (c.Parent == w or c.Parent == w.ActiveTab) then table.insert(cats, c) end
+    end
+    return cats
+end
+function Window:_layout()
+    if self.Dead then return end
+    local area = screen(self)
+    if area.X < 1 or area.Y < 1 then return end
+    local margin = self.Touch and 6 or 12
+    local scale = math.min(
+        self.UIScale,
+        math.max(0.35, (area.X - 2 * margin) / 270),
+        math.max(0.35, (area.Y - 2 * margin) / 185)
+    )
+    self.Scale = scale
+    self.Zoom.Scale = scale
+    local width = math.max(1, math.min(self.Width, math.floor((area.X - 2 * margin) / scale)))
+    local height = math.max(1, math.min(self.Height, math.floor((area.Y - 2 * margin) / scale)))
+    local small = width < 665
+    local r = self.Row
+    local barH = r + 14
+    local compact = small and not self.Minimized
+    if compact then
+        barH += r + 5
+    end
+    if self.Minimized then height = barH end
+    self._size = Vector2.new(width, height) * scale
+    local p = positionFor(self)
+    self.Root.Position = offset(p.X, p.Y)
+    self.Root.Size = offset(self._size.X, self._size.Y)
+    self.Desk.Size = offset(width, height)
+    self.Bar.Size = dim(1, 0, 0, barH)
+    self.Cards.Size = dim(1, 0, 1, -barH - 8)
+    self.Cards.Position = offset(0, barH + 8)
+    self.Cards.Visible = not self.Minimized
+    self.Grip.Visible = not self.Minimized and self.Options.Resizable ~= false
+    self.MinBtn.Text = self.Minimized and "+" or "−"
+    local cats = navigation(self)
+    local gap = self.ColumnGap
+    local capacity = math.max(1, math.floor((width + gap) / (self.MinColumnWidth + gap)))
+    local count = math.max(1, math.min(#cats, capacity, self.MaxColumns))
+    local pages = math.max(1, math.ceil(#cats / count))
+    self.Page = math.clamp(self.Page, 1, pages)
+    self.Pages, self.Columns = pages, count
+    self.Counter.Text = self.Page .. " / " .. pages
+    local showNav = pages > 1 and not self.Minimized
+    local x = width - 7
+    local function place(obj, size, on, y)
+        obj.Visible = on
+        if on then
+            x -= size
+            obj.Size = offset(size, r)
+            obj.Position = offset(x, y or 7)
+            x -= 5
+        end
+    end
+    place(self.CloseBtn, r, true)
+    place(self.MinBtn, r, true)
+    place(self.PaletteBtn, r, not self.Minimized)
+    local tabs = false
+    for _, tab in ipairs(self.Tabs) do
+        if tab.Visible and not self.Minimized then
+            tabs = true
+            break
+        end
+    end
+    place(self.TabBtn, math.min(115, math.floor(width * 0.22)), tabs)
+    self.TabBtn.Text = self.ActiveTab and self.ActiveTab.Name .. "  ▾" or "Tabs"
+    if small then
+        self.Handle.Size = offset(math.max(20, x - 7), r)
+        x = width - 7
+    end
+    local y = compact and r + 12 or 7
+    place(self.Forward, r, showNav, y)
+    place(self.Counter, 48, showNav, y)
+    place(self.Back, r, showNav, y)
+    place(self.Search, math.max(40, small and x - 7 or math.min(275, x - 172)), not self.Minimized, y)
+    if not small then self.Handle.Size = offset(math.max(20, x - 7), r) end
+    local colW = (width - (count - 1) * gap) / count
+    local showing = {}
+    for i = 1, count do
+        local c = cats[(self.Page - 1) * count + i]
+        if c then showing[c] = i end
+    end
+    for _, c in ipairs(self.Categories) do
+        local i = showing[c]
+        c.Root.Visible = i ~= nil
+        if i then
+            c.Root.Size = dim(0, math.floor(colW), 1, 0)
+            c.Root.Position = offset(math.round((i - 1) * (colW + gap)), 0)
+        end
+    end
+    for panel in pairs(self._panels) do
+        panel:_layoutPanel()
+    end
+    self:_dismissOverlay()
+end
+function Window:SetSize(width, height)
+    self.Width, self.Height = math.max(270, width), math.max(185, height)
+    self:_layout()
+end
+function Window:SetScale(scale)
+    self.UIScale = math.clamp(scale, 0.5, 2.5)
+    self:_layout()
+end
+function Window:GoToPage(i)
+    self.Page = math.clamp(math.floor(i), 1, self.Pages or 1)
+    self:_layout()
+end
+function Window:Minimize(on)
+    if on == nil then on = not self.Minimized end
+    self.Minimized = on
+    self:_layout()
+end
+function Window:BringToFront()
+    local i = table.find(Library.Windows, self)
+    if not i then return end
+    table.remove(Library.Windows, i)
+    table.insert(Library.Windows, self)
+    for rank, w in ipairs(Library.Windows) do
+        w.Gui.DisplayOrder = (w.Options.DisplayOrder or 10) + rank
+    end
+end
+function Window:SetVisible(on)
+    if on then
+        self:Open()
+    else
+        self:Close()
+    end
+end
+function Window:Toggle()
+    self:SetVisible(not self.Visible)
+end
+function Window:Open()
+    if self.Dead then return end
+    self:BringToFront()
+    if self.Visible then return end
+    self.Visible = true
+    if self._hide then
+        self._hide()
+        self._hide = nil
+    end
+    self:_layout()
+    self.Root.Visible = true
+    self.FloatLayer.Visible = true
+    if self.Launcher then self.Launcher.Visible = false end
+    self:_sweep()
+    self:Animate(self.Desk, { GroupTransparency = 0, Position = offset(0, 0) }, self.Duration * 1.35)
+    if self.Blur then self:Animate(self.Blur, { Size = self.BlurSize }) end
+end
+function Window:Close()
+    if not self.Visible or self.Dead then return end
+    local focused = UIS:GetFocusedTextBox()
+    if focused and focused:IsDescendantOf(self.Gui) then focused:ReleaseFocus(false) end
+    self.Visible = false
+    self:CancelCapture()
+    if self._drag then self._drag.stop(true) end
+    self:_dismissOverlay()
+    self:_sweep()
+    self.FloatLayer.Visible = false
+    if self.Launcher then self.Launcher.Visible = true end
+    if self.Cursor then self.Cursor.Visible = false end
+    self:Animate(self.Desk, { GroupTransparency = 1, Position = offset(0, 9) }, self.Duration, "Quick")
+    if self.Blur then self:Animate(self.Blur, { Size = 0 }) end
+    self._hide = self:After(self.ReduceMotion and 0 or self.Duration / self.AnimationSpeed, function()
+        self.Root.Visible = false
+        self._hide = nil
+    end)
+end
+function Window:SetToggleKey(key)
+    for _, b in pairs(self.Bindings) do
+        if key and b.Value == key then return false, "Already assigned to " .. b.Name end
+    end
+    self.ToggleKey = key
+    return true
+end
+local function dragWindow(w)
+    local start, origin
+    w:Drag(w.Handle, function(p, began)
+        if began then
+            start, origin = p, positionFor(w)
+            w:BringToFront()
+        end
+        if w.Options.Draggable == false then return end
+        w._position = clampPoint(origin + p - start, screen(w), w._size)
+        w.Root.Position = offset(w._position.X, w._position.Y)
+    end)
+    w:Drag(w.Grip, function(p, began)
+        if began then
+            start, origin = p, w._size
+            w._position = positionFor(w)
+        end
+        local size = origin + p - start
+        local room = screen(w) - w._position
+        w:SetSize(math.min(size.X, room.X) / w.Scale, math.min(size.Y, room.Y) / w.Scale)
+    end)
+end
+
+-- The main window is a sibling of notifications, overlays and the mobile launcher.
+function Library.new(raw)
+    local opt = merge(Library.Defaults, raw)
+    local player = Players.LocalPlayer
+    local parent = opt.Parent or (player and player:FindFirstChildOfClass("PlayerGui"))
+    assert(parent, "Lumen needs a client PlayerGui or a custom Parent")
+    local w = scope(nil, Window)
+    w.Window, w.Options, w.Name = w, opt, opt.Name or "Lumen"
+    w.Components, w.Bindings, w.Categories, w.Tabs = {}, {}, {}, {}
+    w._painters, w._keys, w._gradients, w._panels = {}, {}, {}, {}
+    w._order, w.Page, w.Scale = 0, 1, 1
+    w.StyleChanged, w.ThemesChanged = w:Give(signal()), w:Give(signal())
+    w.Visible, w.Minimized = false, false
+    w.ToggleKey = opt.ToggleKey
+    if w.ToggleKey == nil then w.ToggleKey = Enum.KeyCode.RightShift end
+    w.Touch = opt.Touch
+    if w.Touch == nil then w.Touch = UIS.TouchEnabled end
+    w.Row = math.max(w.Touch and 42 or 26, opt.RowHeight or 32)
+    w.Width, w.Height = math.max(270, opt.Width or 1120), math.max(185, opt.Height or 565)
+    w._position = opt.Position
+    w.UIScale = math.clamp(opt.Scale or 1, 0.5, 2.5)
+    w.MinColumnWidth = math.max(194, opt.MinColumnWidth or (w.Touch and 232 or 206))
+    w.MaxColumns = math.max(1, math.floor(opt.Columns or 5))
+    w.Radius, w.Gap, w.ColumnGap = opt.Radius or 5, opt.Spacing or 6, opt.ColumnGap or 9
+    w.Transparency = math.clamp(opt.Transparency or 0.025, 0, 1)
+    w.Font, w.Bold = opt.Font or Enum.Font.Gotham, opt.BoldFont or Enum.Font.GothamBold
+    w.TextSize = opt.TextSize or (w.Touch and 14 or 13)
+    w.Duration, w.Easing, w.ReduceMotion =
+        math.max(0, opt.Duration or 0.18), opt.Easing or "Smooth", opt.ReduceMotion == true
+    w:SetAnimationSpeed(opt.AnimationSpeed or 1)
+    w.ThemeName = opt.Theme or "Azure"
+    w.Theme = assert(Library.Themes[w.ThemeName], "Unknown theme " .. tostring(w.ThemeName))
+    w.Shimmer = merge({ Enabled = true, Loop = true }, w.Theme.Sweep)
+    if opt.Shimmer ~= nil then assert(w:SetShimmer(opt.Shimmer)) end
+    w.InitialTheme, w.InitialShimmer = w.ThemeName, copy(w.Shimmer)
+    local gui = new(
+        "ScreenGui",
+        parent,
+        {
+            Name = w.Name,
+            ResetOnSpawn = false,
+            ScreenInsets = Enum.ScreenInsets.CoreUISafeInsets,
+            ZIndexBehavior = Enum.ZIndexBehavior.Sibling,
+            DisplayOrder = (opt.DisplayOrder or 10) + #Library.Windows + 1,
+        }
+    )
+    w.Gui = gui
+    table.insert(Library.Windows, w)
+    w:On(gui.Destroying, function()
+        w._guiDestroying = true
+        if not w.Dead then w:Destroy() end
+    end)
+    w.Layer = frame(gui, 0, { Name = "SafeArea", Size = dim(1, 0, 1, 0) })
+    w.Root = frame(w.Layer, 0, { Name = "Window", Visible = false })
+    w.Desk =
+        new("CanvasGroup", w.Root, { BackgroundTransparency = 1, GroupTransparency = 1, Position = offset(0, 9) })
+    w.Zoom = new("UIScale", w.Desk, { Scale = 1 })
+    w.FloatLayer = frame(w.Layer, 0, { Size = dim(1, 0, 1, 0), ZIndex = 20, Visible = false })
+    w.Notices = frame(w.Layer, 0, { Size = dim(1, 0, 1, 0), ZIndex = 80 })
+    w.Bar = surface(w, w.Desk, { Name = "Toolbar", ZIndex = 3 })
+    w.Cards = frame(w.Desk, 0, { Name = "Columns" })
+    w.Body = w.Cards
+    w.Grip = button(
+        w,
+        w.Desk,
+        w.Row,
+        {
+            Name = "Resize",
+            Text = "◢",
+            TextSize = 13,
+            Size = offset(w.Touch and 32 or 20, w.Touch and 32 or 20),
+            BackgroundTransparency = 1,
+            Position = dim(1, 0, 1, 0),
+            AnchorPoint = Vector2.new(1, 1),
+            ZIndex = 9,
+        }
+    )
+    bind(w, w.Grip, "TextColor3", "Muted")
+    local r = w.Row
+    w.Handle = frame(w.Bar, r, { Name = "Move", Position = offset(7, 7) })
+    for i = 0, 2 do
+        local stripe = frame(
+            w.Handle,
+            0,
+            {
+                Size = offset(5, 11 + i * 4),
+                Position = dim(0, 7 + i * 7, 0.5, 2 - i * 2),
+                AnchorPoint = Vector2.new(0.5, 0.5),
+                Rotation = 21,
+                BackgroundTransparency = 0,
+            }
+        )
+        round(stripe, 2)
+        w:Accent(stripe)
+    end
+    label(
+        w,
+        w.Handle,
+        w.Name,
+        { Position = offset(36, 0), Size = dim(1, -38, 1, 0), TextSize = w.TextSize + 2, Font = w.Bold }
+    )
+    w.Search = field(w, w.Bar, { Name = "Find", PlaceholderText = "Search controls…" })
+    stroke(w, w.Search, "Border", 0.4)
+    w.Back, w.Forward = icon(w, w.Bar, "‹"), icon(w, w.Bar, "›")
+    w.Counter = label(w, w.Bar, "", { TextXAlignment = Enum.TextXAlignment.Center })
+    w.TabBtn = button(w, w.Bar, r)
+    w.MinBtn, w.CloseBtn = icon(w, w.Bar, "−"), icon(w, w.Bar, "×")
+    w.PaletteBtn = icon(w, w.Bar, "")
+    local gem = frame(
+        w.PaletteBtn,
+        0,
+        { Position = dim(0.5, -8, 0.5, -8), Size = offset(16, 16), BackgroundTransparency = 0 }
+    )
+    round(gem, 8)
+    w:Accent(gem)
+    w:Click(w.MinBtn, function()
+        w:Minimize()
+    end)
+    w:Click(w.CloseBtn, function()
+        w:Close()
+    end)
+    w:Click(w.Back, function()
+        w:GoToPage(w.Page == 1 and w.Pages or w.Page - 1)
+    end)
+    w:Click(w.Forward, function()
+        w:GoToPage(w.Page == w.Pages and 1 or w.Page + 1)
+    end)
+    w:Click(w.TabBtn, function()
+        w:_tabMenu()
+    end)
+    w:Click(w.PaletteBtn, function()
+        w:ShowThemeEditor()
+    end)
+    w:On(w.Search:GetPropertyChangedSignal("Text"), function()
+        w:_searchMenu()
+    end)
+    w:On(w.Search.Focused, function()
+        w:_searchMenu()
+    end)
+    w:On(w.Search.FocusLost, function(enter)
+        if enter and w._firstResult then w:Focus(w._firstResult) end
+    end)
+    if opt.Blur then
+        w.BlurSize = type(opt.Blur) == "number" and math.clamp(opt.Blur, 0, 56) or 10
+        w.Blur = w:Give(new("BlurEffect", game:GetService("Lighting"), { Name = w.Name .. "Blur", Size = 0 }))
+    end
+    if opt.Cursor then
+        local cursor = frame(
+            w.Layer,
+            0,
+            {
+                Size = offset(14, 14),
+                AnchorPoint = Vector2.new(0.5, 0.5),
+                BackgroundTransparency = 0.62,
+                Visible = false,
+                ZIndex = 110,
+            }
+        )
+        round(cursor, 8)
+        bind(w, cursor, "BackgroundColor3", "Accent")
+        stroke(w, cursor, "Accent", 0.24)
+        w:On(UIS.InputChanged, function(input)
+            if input.UserInputType ~= Enum.UserInputType.MouseMovement then return end
+            cursor.Visible = w.Visible and inside(w.Root, point(input))
+            local p = point(input) - w.Layer.AbsolutePosition
+            cursor.Position = offset(p.X, p.Y)
+        end)
+        w.Cursor = cursor
+    end
+    if opt.MobileToggle == true or (w.Touch and opt.MobileToggle ~= false) then
+        local size = 44
+        local launcher = button(
+            w,
+            w.Layer,
+            size,
+            { Text = "≡", TextSize = 23, Size = offset(size, size), Position = dim(0, 8, 1, -size - 8), ZIndex = 70 }
+        )
+        stroke(w, launcher, "Accent")
+        w:Click(launcher, function()
+            w:Toggle()
+        end)
+        w.Launcher = launcher
+    end
+    inputs(w)
+    dragWindow(w)
+    w:On(w.Layer:GetPropertyChangedSignal("AbsoluteSize"), function()
+        w:_layout()
+    end)
+    w:_layout()
+    if opt.Open == true then w:Open() end
+    return w
+end
+
+do
+    local function bool(v)
+        assert(type(v) == "boolean", "Expected a boolean")
+        return v
+    end
+    local function freeRoot(c)
+        c.Root:FindFirstChildOfClass("UIListLayout"):Destroy()
+        c.Root.AutomaticSize = Enum.AutomaticSize.None
+        c.Persistent = false
+    end
+    local function removeFrom(c, array)
+        local index = table.find(array, c)
+        if index then table.remove(array, index) end
+    end
+    local function firstTab(w)
+        for _, other in ipairs(w.Tabs) do
+            if other.Visible and not other.Dead then return other end
+        end
+        return nil
+    end
+    function Window:AddTab(raw)
+        local opt = options(raw)
+        local c = component(self, "Tab", opt, false, bool)
+        freeRoot(c)
+        c.Root.Visible, c.Searchable = false, false
+        c.Body = self.Cards
+        table.insert(self.Tabs, c)
+        function c:SetVisible(on)
+            if self.Dead then return end
+            self.Visible = on == true
+            local w = self.Window
+            if w.ActiveTab == self and not self.Visible then
+                w:SelectTab(firstTab(w))
+            elseif not w.ActiveTab and self.Visible then
+                self:Select()
+            else
+                w:_layout()
+            end
+        end
+        function c:Select()
+            self.Window:SelectTab(self)
+        end
+        c.Render = function(on, initial)
+            if initial then return end
+            if on then
+                self:SelectTab(c)
+            elseif self.ActiveTab == c then
+                self:SelectTab(nil)
+            end
+        end
+        c:Give(function()
+            removeFrom(c, self.Tabs)
+            if self.ActiveTab == c then self:SelectTab(firstTab(self)) end
+            self:_layout()
+        end)
+        finish(c)
+        if c.Visible and (not self.ActiveTab or c.Value) then
+            self:SelectTab(c)
+        elseif not c.Visible then
+            c.Value = false
+        end
+        return c
+    end
+    function Window:SelectTab(tab)
+        if self.Dead then return end
+        if type(tab) == "string" then
+            local match
+            for _, t in ipairs(self.Tabs) do
+                if t.Name == tab then
+                    match = t
+                    break
+                end
+            end
+            assert(match, "Unknown tab")
+            tab = match
+        end
+        assert(not tab or table.find(self.Tabs, tab), "Tab belongs to another window")
+        if tab then tab.Visible = true end
+        local prev = self.ActiveTab
+        self.ActiveTab, self.Page = tab, 1
+        if prev and prev ~= tab and prev.Value then
+            prev.Value = false
+            prev:Emit(false, prev)
+        end
+        if tab and not tab.Value then
+            tab.Value = true
+            tab:Emit(true, tab)
+        end
+        self:_layout()
+    end
+    function Node:AddCategory(raw)
+        local w, opt = self.Window, options(raw)
+        assert(self == w or self.Kind == "Tab", "Add categories to windows or tabs")
+        local c = component(self, "Category", opt, true, bool)
+        freeRoot(c)
+        local panel = surface(c, c.Root, { Name = "Column", Size = dim(1, 0, 1, 0) })
+        local head = button(
+            c,
+            panel,
+            w.Row + 6,
+            {
+                Name = "Title",
+                BackgroundTransparency = 1,
+                Text = string.upper(c.Name),
+                TextSize = w.TextSize + 1,
+                Font = w.Bold,
+            }
+        )
+        local line = frame(
+            panel,
+            1,
+            { Size = dim(1, -20, 0, 1), Position = offset(10, w.Row + 5), BackgroundTransparency = 0.34 }
+        )
+        bind(c, line, "BackgroundColor3", "Border")
+        c.Scroll, c.Body = scroll(c, panel, w.Row + 9, 10)
+        c.Render = function(on)
+            c.Scroll.Visible = on
+            panel.Size = on and dim(1, 0, 1, 0) or dim(1, 0, 0, w.Row + 6)
+        end
+        c:Give(function()
+            removeFrom(c, w.Categories)
+            if not w.Dead then w:_layout() end
+        end)
+        local start, dragged
+        c:Drag(head, function(p, began)
+            if began then
+                start = p
+                dragged = false
+                return
+            end
+            if opt.Reorder == false or (p - start).Magnitude < 7 then return end
+            dragged = true
+            line.BackgroundTransparency = 0
+            line.BackgroundColor3 = w.Theme.Accent
+            for index, other in ipairs(w.Categories) do
+                if other ~= c and other.Root.Visible and inside(other.Root, p) then
+                    local from = table.find(w.Categories, c)
+                    w.Categories[index], w.Categories[from] = c, other
+                    w:_layout()
+                    break
+                end
+            end
+        end, function()
+            if not c.Dead then
+                line.BackgroundTransparency = 0.34
+                line.BackgroundColor3 = w.Theme.Border
+            end
+        end)
+        c:Click(head, function()
+            if not dragged and opt.Collapsible ~= false then c:Set(not c.Value) end
+        end)
+        table.insert(w.Categories, c)
+        finish(c)
+        w:_layout()
+        return c
+    end
+    local function fill(c, items)
+        if not items then return end
+        local ok, result = pcall(c.AddItems, c, items)
+        if not ok then
+            c:Destroy()
+            error(result, 3)
+        end
+        c.Items = result
+    end
+    local function folder(parent, kind, raw)
+        local opt = options(raw)
+        local module = kind == "Module"
+        local w = parent.Window
+        local c = component(parent, kind, opt, not module and opt.Expanded ~= false, bool)
+        c.Persistent = module and opt.Persistent ~= false or opt.Persistent == true
+        local height = kind == "Section" and math.max(w.Row - 6, 26) or w.Row
+        local header =
+            button(c, c.Root, height, { Name = "Header", BackgroundTransparency = kind == "Section" and 1 or 0 })
+        local back = frame(header, 0, { Name = "Active", Size = dim(1, 0, 1, 0), BackgroundTransparency = 1 })
+        round(back, w.Radius)
+        if module then c:Accent(back, opt.Color) end
+        local title = label(c, header, kind == "Section" and string.upper(c.Name) or c.Name, {
+            TextXAlignment = module and Enum.TextXAlignment.Center or Enum.TextXAlignment.Left,
+            Position = offset(module and 4 or 8, 0),
+            Font = w.Bold,
+            TextColor3 = w.Theme.Text,
+            TextSize = kind == "Section" and w.TextSize - 1 or w.TextSize,
+        })
+        local arrow = button(
+            c,
+            header,
+            height,
+            {
+                Name = "Expand",
+                Size = offset(height, height),
+                Position = dim(1, -height, 0, 0),
+                BackgroundTransparency = 1,
+                Text = "›",
+                TextColor3 = w.Theme.Muted,
+                TextSize = w.TextSize + 6,
+                ZIndex = 3,
+            }
+        )
+        local clip = frame(c.Root, 0, { Name = "Clip", ClipsDescendants = true })
+        c.Body = stack(clip, w.Gap)
+        pad(c.Body, kind == "Group" and 5 or 2, 2)
+        c.Expanded = module and opt.Expanded ~= false or not module and c.Value
+        local function colors(t, instant)
+            local active = module and c.Value
+            c:Animate(
+                title,
+                { TextColor3 = active and t.OnAccent or kind == "Section" and t.Muted or t.Text },
+                nil,
+                nil,
+                instant
+            )
+            c:Animate(arrow, { TextColor3 = active and t.OnAccent or t.Muted }, nil, nil, instant)
+        end
+        local function sync(instant)
+            local has = not module or #c.Body:GetChildren() > 2
+            local canFold = opt.Collapsible ~= false and has
+            arrow.Visible = canFold
+            title.Size = dim(1, canFold and -height - 6 or -10, 1, 0)
+            c:Animate(arrow, { Rotation = c.Expanded and 90 or 0 }, nil, nil, instant)
+            c:Fold(clip, c.Body, has and c.Expanded, instant)
+        end
+        function c:SetExpanded(on, instant)
+            if self.Dead then return end
+            if not module then return self:Set(on) end
+            self.Expanded = on == true
+            sync(instant)
+            return true
+        end
+        c.Render = function(v, instant)
+            if not module then c.Expanded = v end
+            if module and v and not instant then c:Glow(back, opt.Color) end
+            colors(w.Theme, instant)
+            c:Animate(back, { BackgroundTransparency = module and v and 0 or 1 }, nil, nil, instant)
+            sync(instant)
+        end
+        c:Paint(colors)
+        c:Click(header, function()
+            if module or opt.Collapsible ~= false then c:Set(not c.Value) end
+        end, true)
+        c:Click(arrow, function()
+            c:SetExpanded(not c.Expanded)
+        end)
+        c:On(header.MouseButton2Click, function()
+            if not c:IsDisabled() and opt.Collapsible ~= false and not opt.Context then
+                c:SetExpanded(not c.Expanded)
+            end
+        end)
+        if module then
+            local function changed()
+                if not c.Dead then sync(true) end
+            end
+            c:On(c.Body.ChildAdded, changed)
+            c:On(c.Body.ChildRemoved, changed)
+        end
+        finish(c)
+        fill(c, opt.Items)
+        return c
+    end
+    function Node:AddModule(opt)
+        return folder(self, "Module", opt)
+    end
+    function Node:AddGroup(opt)
+        return folder(self, "Group", opt)
+    end
+    function Node:AddSection(opt)
+        return folder(self, "Section", opt)
+    end
+
+    function Window:AddPanel(raw)
+        local opt, w = options(raw), self
+        local c = component(w, "Panel", opt, true, bool)
+        freeRoot(c)
+        c.Root.Parent = w.FloatLayer
+        c.Root.Active = true
+        c.Root.ZIndex = 2
+        c.Position = opt.Position
+        local shell = surface(c, c.Root, { Size = dim(1, 0, 1, 0) })
+        local head = label(
+            c,
+            shell,
+            c.Name,
+            { Position = offset(10, 4), Size = dim(1, -w.Row - 20, 0, w.Row), Font = w.Bold }
+        )
+        local close = icon(c, shell, "×")
+        close.Position = dim(1, -w.Row - 4, 0, 4)
+        c:Click(close, function()
+            c:Set(false)
+        end)
+        c.Scroll, c.Body = scroll(c, shell, w.Row + 8, 6)
+        self._panels[c] = true
+        c:Give(function()
+            self._panels[c] = nil
+        end)
+        function c:_layoutPanel()
+            local area = screen(w)
+            local sz = Vector2.new(
+                math.min(opt.Width or 260, math.max(1, area.X - 10)),
+                math.min(opt.Height or 360, math.max(1, area.Y - 10))
+            )
+            local p = clampPoint(c.Position or (area - sz) * 0.5, area, sz)
+            c.Root.Size = offset(sz.X, sz.Y)
+            c.Root.Position = offset(p.X, p.Y)
+        end
+        function c:Raise()
+            for panel in pairs(w._panels) do
+                panel.Root.ZIndex = panel == self and 3 or 2
+            end
+        end
+        local origin, start
+        c:Drag(head, function(p, began)
+            if began then
+                c:Raise()
+                origin = c.Root.AbsolutePosition - w.Layer.AbsolutePosition
+                start = p
+            end
+            c.Position = origin + p - start
+            c:_layoutPanel()
+        end)
+        function c:SetVisible(on)
+            return self:Set(on == true)
+        end
+        if opt.Visible == false then
+            c.Value, c.Default = false, false
+        end
+        c.Render = function(open)
+            Node.SetVisible(c, open)
+            if open then
+                c:Raise()
+                c:_layoutPanel()
+            end
+        end
+        finish(c)
+        fill(c, opt.Items)
+        return c
+    end
+end
+
+function Window:_dismissOverlay()
+    if self._overlay then self._overlay:Destroy() end
+    self._overlay, self._menu, self._menuTarget, self._tipTarget, self._firstResult = nil, nil, nil, nil, nil
+end
+local function popover(w, target, p, width, height)
+    w:_dismissOverlay()
+    local s = w:ChildScope()
+    w._overlay = s
+    local area = screen(w)
+    local size = Vector2.new(math.max(1, math.min(width, area.X - 8)), math.max(1, math.min(height, area.Y - 8)))
+    local where = clampPoint(p - w.Layer.AbsolutePosition, area, size)
+    local shell = surface(
+        s,
+        w.Layer,
+        {
+            Size = offset(size.X, size.Y),
+            Position = offset(where.X, where.Y + 5),
+            ZIndex = 99,
+            Active = true,
+            Name = "Popover",
+        }
+    )
+    s:Give(shell)
+    w._menu, w._menuTarget = shell, target
+    s:Animate(shell, { Position = offset(where.X, where.Y) }, 0.14)
+    return s, shell
+end
+function Window:_menuAt(target, p, items, width)
+    local h = self.Row + 3
+    local s, pop =
+        popover(self, target, p, width or 224, math.min(#items * h + 13, math.max(h, screen(self).Y * 0.6)))
+    local _, content = scroll(s, pop, 2, 2)
+    content:FindFirstChildOfClass("UIListLayout").Padding = UDim.new(0, 3)
+    for _, item in ipairs(items) do
+        local b = button(
+            s,
+            content,
+            self.Row,
+            {
+                Text = item.Text,
+                TextSize = self.TextSize - 1,
+                TextXAlignment = Enum.TextXAlignment.Left,
+                Font = self.Font,
+            }
+        )
+        pad(b, 8, 0)
+        if item.Active then stroke(s, b, "Accent") end
+        if item.Callback then
+            s:Click(b, function()
+                self:_dismissOverlay()
+                if not target:IsDisabled() then safe(item.Callback, target) end
+            end)
+        else
+            b.Interactable = false
+            bind(s, b, "TextColor3", "Muted")
+        end
+    end
+end
+function Window:_tabMenu()
+    local items = {}
+    for _, tab in ipairs(self.Tabs) do
+        if tab.Visible then
+            table.insert(items, {
+                Text = tab.Name,
+                Active = self.ActiveTab == tab,
+                Callback = function()
+                    tab:Select()
+                end,
+            })
+        end
+    end
+    self:_menuAt(self, self.TabBtn.AbsolutePosition + Vector2.new(0, self.TabBtn.AbsoluteSize.Y + 6), items, 180)
+end
+function Node:SetContext(actions)
+    self.Context = actions
+    if self._contextReady then return end
+    self._contextReady = true
+    local function show(p)
+        if self:IsDisabled() or not self.Context or #self.Context == 0 then return end
+        self.Window:_menuAt(self, p, self.Context)
+    end
+    self:On(self.Root.InputBegan, function(input)
+        if input.UserInputType == Enum.UserInputType.MouseButton2 then show(point(input)) end
+    end)
+    self:On(self.Root.TouchLongPress, function(points, state)
+        if state == Enum.UserInputState.Begin and points[1] then show(points[1]) end
+    end)
+end
+function Node:SetTooltip(message)
+    self.Tooltip = message
+    if self._tipReady then return end
+    self._tipReady = true
+    local w = self.Window
+    local cancel
+    self:Hover(self.Root, function(insideRoot)
+        if cancel then
+            cancel()
+            cancel = nil
+        end
+        if not insideRoot then
+            if w._tipTarget == self then w:_dismissOverlay() end
+            return
+        end
+        cancel = self:After(0.43, function()
+            cancel = nil
+            if w._menu or not w.Visible or not self.Tooltip or self:IsDisabled() then return end
+            local size = math.min(250, math.max(1, screen(w).X - 8))
+            local metrics =
+                game:GetService("TextService")
+                    :GetTextSize(self.Tooltip, w.TextSize, w.Font, Vector2.new(math.max(1, size - 24), 1000))
+            local s, pop = popover(
+                w,
+                self,
+                self.Root.AbsolutePosition + Vector2.new(0, self.Root.AbsoluteSize.Y + 5),
+                size,
+                metrics.Y + 20
+            )
+            w._tipTarget = self
+            pop.Active = false
+            label(
+                s,
+                pop,
+                self.Tooltip,
+                {
+                    TextWrapped = true,
+                    TextTruncate = Enum.TextTruncate.None,
+                    Size = dim(1, -20, 1, -8),
+                    Position = offset(10, 4),
+                }
+            )
+        end)
+    end)
+end
+local function pathTo(c)
+    local path = {}
+    while c and c ~= c.Window do
+        table.insert(path, 1, c)
+        c = c.Parent
+    end
+    return path
+end
+function Window:Find(query)
+    local result = {}
+    local q = string.lower(query or "")
+    for _, c in pairs(self.Components) do
+        if c.Searchable and not c.Dead and string.find(string.lower(c.Name), q, 1, true) then
+            local visible = true
+            for _, ancestor in ipairs(pathTo(c)) do
+                if not ancestor.Visible and ancestor.Kind ~= "Panel" then
+                    visible = false
+                    break
+                end
+            end
+            if visible then table.insert(result, c) end
+        end
+    end
+    table.sort(result, function(a, b)
+        return a.Order < b.Order
+    end)
+    return result
+end
+function Window:Focus(c)
+    if not c or c.Dead or c.Window ~= self then return false end
+    self.Search.Text = ""
+    self.Search:ReleaseFocus(false)
+    self:_dismissOverlay()
+    self:Open()
+    if self.Minimized then self:Minimize(false) end
+    local scroller
+    for _, ancestor in ipairs(pathTo(c)) do
+        if ancestor.Kind == "Tab" then
+            ancestor:Select()
+        elseif ancestor.Kind == "Category" then
+            local i = table.find(navigation(self), ancestor)
+            if not i then return false end
+            self:GoToPage(math.ceil(i / self.Columns))
+            ancestor:Set(true)
+            scroller = ancestor.Scroll
+        elseif ancestor.Kind == "Panel" then
+            ancestor:Set(true)
+            ancestor:Raise()
+            scroller = ancestor.Scroll
+        elseif ancestor ~= c then
+            if ancestor.SetExpanded then
+                ancestor:SetExpanded(true, true)
+            elseif ancestor.SetOpen then
+                ancestor:SetOpen(true, true)
+            end
+        end
+    end
+    c:After(self.Duration / self.AnimationSpeed + 0.035, function()
+        if scroller then
+            local dy = c.Root.AbsolutePosition.Y - scroller.AbsolutePosition.Y
+            local scale = scroller:IsDescendantOf(self.Desk) and self.Scale or 1
+            local pos = math.max(0, scroller.CanvasPosition.Y + dy / scale - 7)
+            c:Animate(scroller, { CanvasPosition = Vector2.new(0, pos) }, 0.22)
+        end
+        local s = c:ChildScope()
+        local shine = s:Give(stroke(s, c.Root, "Accent", 0))
+        shine.Thickness = 2
+        s:Animate(shine, { Transparency = 1 }, 1, "Soft")
+        s:After(1.05 / self.AnimationSpeed, function()
+            s:Destroy()
+        end)
+    end)
+    return true
+end
+function Window:_searchMenu()
+    if self.Dead then return end
+    local q = self.Search.Text
+    self:_dismissOverlay()
+    if q == "" then return end
+    local found, items = self:Find(q), {}
+    for _, c in ipairs(found) do
+        local parent = c.Parent
+        local detail = parent ~= self and ("    ·    " .. parent.Name) or ""
+        table.insert(items, {
+            Text = c.Name .. detail,
+            Callback = function()
+                self:Focus(c)
+            end,
+        })
+    end
+    if #items == 0 then table.insert(items, { Text = "No matches" }) end
+    self:_menuAt(
+        self,
+        self.Search.AbsolutePosition + Vector2.new(0, self.Search.AbsoluteSize.Y + 5),
+        items,
+        math.max(254, self.Search.AbsoluteSize.X)
+    )
+    self._firstResult = found[1]
+end
+
+-- Basic controls
+do
+    local center = Vector2.new(0.5, 0.5)
+    local middle = dim(0.5, 0, 0.5, 0)
+    local xCenter = Enum.TextXAlignment.Center
+    local xRight = Enum.TextXAlignment.Right
+
+    local function motion(c, gui, props, duration, instant)
+        c:Animate(gui, props, c.Options.Duration or duration, c.Options.Easing, instant)
+    end
+
+    local function finite(v: number): number
+        assert(type(v) == "number" and math.abs(v) < math.huge, "Expected a finite number")
+        return v
+    end
+
+    local function textValue(v)
+        assert(type(v) == "string", "Expected a string")
+        return v
+    end
+
+    local function static(c)
+        c.Persistent = c.Options.Persistent == true
+        return c
+    end
+
+    local function caption(c, parent, text, props)
+        props.TextColor3 = props.TextColor3 or c.Window.Theme.Muted
+        props.TextSize = props.TextSize or math.max(10, c.Window.TextSize - 1)
+        local view = label(c, parent, text, props)
+        bind(c, view, "TextColor3", "Muted")
+        return view
+    end
+
+    local function prose(c, parent, text, props)
+        props.Size = dim(1, 0, 0, 0)
+        props.AutomaticSize = Enum.AutomaticSize.Y
+        props.TextWrapped = true
+        props.TextTruncate = Enum.TextTruncate.None
+        props.TextYAlignment = Enum.TextYAlignment.Top
+        props.LineHeight = 1.14
+        return label(c, parent, text, props)
+    end
+
+    local function accentLayer(c, parent, color, radius)
+        local layer = frame(parent, 0, {
+            Name = "Accent",
+            Size = dim(1, 0, 1, 0),
+            BackgroundTransparency = 0,
+        })
+        round(layer, radius or c.Window.Radius)
+        c:Accent(layer, color)
+        return layer
+    end
+
+    function Node:AddToggle(opt)
+        opt = options(opt)
+        local style = opt.Style or "Switch"
+        assert(style == "Check" or style == "Switch" or style == "Fill", "Unknown toggle style")
+        local c = component(self, "Toggle", opt, false, function(v)
+            assert(type(v) == "boolean", "Expected a boolean")
+            return v
+        end)
+        local w = c.Window
+        local fill = style == "Fill"
+        local check = style == "Check"
+        local row = button(c, c.Root, w.Row, {
+            Name = "Toggle",
+            BackgroundColor3 = fill and opt.OffColor or nil,
+        })
+        local track, indicator, backdrop
+        if fill then
+            backdrop = accentLayer(c, row, opt.Color)
+            local sheen = frame(row, w.Row, { BackgroundColor3 = rgb(255, 255, 255) })
+            round(sheen, w.Radius)
+            c:Hover(row, function(over)
+                motion(c, sheen, { BackgroundTransparency = over and 0.91 or 1 }, 0.13)
+            end)
+        else
+            local trackWidth = check and 18 or 34
+            track = frame(row, 18, {
+                AnchorPoint = Vector2.new(1, 0.5),
+                Position = dim(1, -8, 0.5, 0),
+                Size = offset(trackWidth, 18),
+                BackgroundTransparency = 0,
+            })
+            local radius = check and 4 or 9
+            round(track, radius)
+            backdrop = accentLayer(c, track, opt.Color, radius)
+            if check then
+                indicator = label(c, track, "✓", {
+                    Font = w.Bold,
+                    TextSize = 15,
+                    TextXAlignment = xCenter,
+                    TextColor3 = w.Theme.OnAccent,
+                })
+                bind(c, indicator, "TextColor3", "OnAccent")
+            else
+                indicator = frame(track, 12, {
+                    Name = "Thumb",
+                    AnchorPoint = center,
+                    Size = offset(12, 12),
+                    BackgroundTransparency = 0,
+                    BackgroundColor3 = rgb(255, 255, 255),
+                })
+                round(indicator, 6)
+            end
+        end
+        local title = label(c, row, c.Name, {
+            Font = fill and w.Bold or w.Font,
+            TextXAlignment = fill and xCenter or Enum.TextXAlignment.Left,
+            TextColor3 = w.Theme.Text,
+            Position = offset(8, 0),
+            Size = dim(1, fill and -16 or (check and -42 or -58), 1, 0),
+        })
+        if opt.Description and opt.Description ~= "" then
+            local note = prose(c, c.Root, opt.Description, {
+                TextSize = math.max(10, w.TextSize - 1),
+                TextColor3 = w.Theme.Muted,
+            })
+            bind(c, note, "TextColor3", "Muted")
+        end
+        local function colors(t, initial)
+            if track then motion(c, track, { BackgroundColor3 = opt.OffColor or t.Border }, 0.15, initial) end
+            motion(c, title, { TextColor3 = fill and c.Value and t.OnAccent or t.Text }, 0.15, initial)
+        end
+        c:Paint(colors)
+        c.Render = function(value, initial)
+            colors(w.Theme, initial)
+            motion(c, backdrop, { BackgroundTransparency = value and 0 or 1 }, 0.16, initial)
+            if check then
+                motion(
+                    c,
+                    indicator,
+                    { TextTransparency = value and 0 or 1, Rotation = value and 0 or -18 },
+                    0.14,
+                    initial
+                )
+            elseif not fill then
+                motion(
+                    c,
+                    indicator,
+                    { Position = value and dim(1, -9, 0.5, 0) or dim(0, 9, 0.5, 0) },
+                    0.16,
+                    initial
+                )
+            end
+        end
+        c:Click(row, function()
+            c:Set(not c.Value)
+        end, true)
+        return finish(c)
+    end
+
+    local function decimalPlaces(n)
+        for places = 0, 9 do
+            local scaled = n * 10 ^ places
+            if math.abs(scaled - math.round(scaled)) <= math.max(1, math.abs(scaled)) * 1e-14 then return places end
+        end
+        return 9
+    end
+
+    local function range(opt)
+        local low, high = finite(opt.Min or 0), finite(opt.Max or 100)
+        assert(high > low and high - low < math.huge, "Max must exceed Min by a finite amount")
+        return low, high
+    end
+
+    -- The rail is inset from the hitbox so both end stops are easy to reach.
+    local function rail(c, parent, vertical, thickness, color, inset)
+        local track = frame(parent, 0, {
+            Name = "Track",
+            BackgroundTransparency = 0,
+            AnchorPoint = center,
+            Position = middle,
+            Size = vertical and dim(0, thickness, 1, -inset * 2) or dim(1, -inset * 2, 0, thickness),
+        })
+        round(track, thickness / 2)
+        bind(c, track, "BackgroundColor3", "Border")
+        local fill = accentLayer(c, track, color, thickness / 2)
+        if vertical then
+            fill.AnchorPoint = Vector2.new(0, 1)
+            fill.Position = dim(0, 0, 1, 0)
+        end
+        return track, fill
+    end
+
+    function Node:AddSlider(opt)
+        opt = options(opt)
+        local low, high = range(opt)
+        local precision = finite(opt.Precision or 0)
+        assert(precision % 1 == 0 and precision >= 0 and precision <= 9, "Precision must be an integer from 0 to 9")
+        local stepSize = finite(opt.Step or 10 ^ -precision)
+        assert(stepSize >= 1e-9, "Step must be at least 0.000000001")
+        precision = math.max(precision, decimalPlaces(stepSize), decimalPlaces(low), decimalPlaces(high))
+        local format = "%." .. precision .. "f"
+        local function normalize(v)
+            v = math.clamp(finite(v), low, high)
+            local nearest = low + math.round((v - low) / stepSize) * stepSize
+            -- Allow the exact maximum even when the last interval is shorter.
+            if high - v <= math.abs(v - nearest) then return high end
+            return math.clamp(tonumber(string.format(format, nearest)), low, high)
+        end
+        local c = component(self, "Slider", opt, low, normalize)
+        local w, vertical = c.Window, opt.Vertical == true
+        local header = frame(c.Root, w.Touch and w.Row or 24)
+        local valueWidth = opt.ValueWidth or 62
+        label(c, header, c.Name, { Size = dim(1, -valueWidth - 5, 1, 0) })
+        local props = {
+            Name = "Value",
+            AnchorPoint = Vector2.new(1, 0.5),
+            Position = dim(1, 0, 0.5, 0),
+            Size = dim(0, valueWidth, 1, 0),
+            TextXAlignment = xCenter,
+            TextSize = math.max(10, w.TextSize - 1),
+        }
+        local readout
+        if opt.Editable then
+            readout = field(c, header, props)
+        else
+            props.TextXAlignment = xRight
+            readout = caption(c, header, "", props)
+        end
+
+        local hit = new("TextButton", c.Root, {
+            Name = "Scrub",
+            BackgroundTransparency = 1,
+            Text = "",
+            AutoButtonColor = false,
+            Size = dim(1, 0, 0, vertical and math.max(52, opt.Height or 118) or (w.Touch and w.Row or 22)),
+        })
+        local track, fill = rail(c, hit, vertical, 5, opt.Color, 9)
+        if vertical then
+            for _, isHigh in ipairs({ true, false }) do
+                caption(c, hit, string.format(format, isHigh and high or low), {
+                    AnchorPoint = Vector2.new(0, 0.5),
+                    Position = dim(0.5, 15, isHigh and 0 or 1, isHigh and 9 or -9),
+                    Size = dim(0.5, -15, 0, 18),
+                })
+            end
+        end
+        local thumb = frame(track, 0, {
+            Name = "Thumb",
+            BackgroundTransparency = 0,
+            BackgroundColor3 = rgb(255, 255, 255),
+            AnchorPoint = center,
+            Size = offset(12, 12),
+        })
+        round(thumb, 9)
+        stroke(c, thumb, "Background", 0.65)
+
+        local editing, dragging, over = false, false, false
+        local function resizeThumb()
+            local size = dragging and 17 or (over and 15 or 12)
+            motion(c, thumb, { Size = offset(size, size) }, 0.12)
+        end
+        local function showValue(v)
+            readout.Text = string.format(format, v) .. (editing and "" or opt.Suffix or "")
+        end
+        if opt.Editable then
+            c:On(readout.Focused, function()
+                if c:IsDisabled() then
+                    readout:ReleaseFocus()
+                    return
+                end
+                editing = true
+                showValue(c.Value)
+                readout.CursorPosition = #readout.Text + 1
+                readout.SelectionStart = 1
+            end)
+            c:On(readout.FocusLost, function()
+                if not editing then return end
+                editing = false
+                local typed = tonumber(readout.Text)
+                if typed and not c:IsDisabled() then c:Set(typed) end
+                if not c.Dead then showValue(c.Value) end
+            end)
+        end
+        c:Hover(hit, function(hovered)
+            over = hovered
+            resizeThumb()
+        end)
+        c:Drag(hit, function(p)
+            if not dragging then
+                dragging = true
+                resizeThumb()
+            end
+            local size, origin = track.AbsoluteSize, track.AbsolutePosition
+            local length = vertical and size.Y or size.X
+            if length <= 0 then return end
+            local fraction = vertical and 1 - (p.Y - origin.Y) / length or (p.X - origin.X) / length
+            c:Set(low + (high - low) * math.clamp(fraction, 0, 1))
+        end, function()
+            dragging = false
+            resizeThumb()
+        end)
+        c.Render = function(v, initial)
+            local ratio = (v - low) / (high - low)
+            if not editing then showValue(v) end
+            local size = vertical and dim(1, 0, ratio, 0) or dim(ratio, 0, 1, 0)
+            local pos = vertical and dim(0.5, 0, 1 - ratio, 0) or dim(ratio, 0, 0.5, 0)
+            motion(c, fill, { Size = size }, 0.12, initial or dragging)
+            motion(c, thumb, { Position = pos }, 0.12, initial or dragging)
+        end
+        return finish(c)
+    end
+
+    function Node:AddProgress(opt)
+        opt = options(opt)
+        local low, high = range(opt)
+        local c = static(component(self, "Progress", opt, low, function(v)
+            return math.clamp(finite(v), low, high)
+        end))
+        local w = c.Window
+        local header = frame(c.Root, math.max(20, w.TextSize + 6))
+        label(c, header, c.Name, { Size = dim(1, -52, 1, 0) })
+        local readout = caption(c, header, "", {
+            TextXAlignment = xRight,
+            Size = offset(48, math.max(20, w.TextSize + 6)),
+            Position = dim(1, -48, 0, 0),
+        })
+        local thickness = math.max(2, opt.Thickness or 6)
+        local _, fill = rail(c, frame(c.Root, thickness + 4), false, thickness, opt.Color, 0)
+        c.Render = function(v, initial)
+            local ratio = (v - low) / (high - low)
+            readout.Text = tostring(math.round(100 * ratio)) .. "%"
+            motion(c, fill, { Size = dim(ratio, 0, 1, 0) }, 0.25, initial)
+        end
+        return finish(c)
+    end
+
+    local function resolveIcon(value)
+        local item: any = Library.Icons[value] or value
+        if type(item) == "number" then
+            assert(finite(item) > 0 and item % 1 == 0, "Expected a positive asset ID")
+            item = string.format("%.0f", item :: number)
+        end
+        assert(type(item) == "string" and #item > 0, "Expected an icon or asset ID")
+        if item:match("^%d+$") then item = "rbxassetid://" .. item end
+        return item, item:find("://", 1, true) ~= nil
+    end
+
+    local function action(parent, opt, iconOnly)
+        opt = options(opt)
+        local style = opt.Style or (iconOnly and "Secondary" or "Primary")
+        local primary, danger = style == "Primary", style == "Danger"
+        assert(
+            primary or danger or style == "Secondary" or style == "Ghost" or style == "Outline",
+            "Unknown button style"
+        )
+        local icon, isImage
+        if opt.Icon or iconOnly then
+            icon, isImage = resolveIcon(opt.Icon or opt.Name)
+        end
+        local c = static(component(parent, iconOnly and "IconButton" or "Button", opt, 0, function(v)
+            assert(finite(v) >= 0 and v % 1 == 0, "Expected a nonnegative press count")
+            return v
+        end))
+        local w = c.Window
+        local height = opt.Height or w.Row
+        local host = frame(c.Root, height)
+        local hit = new("TextButton", host, {
+            Name = "Action",
+            BackgroundTransparency = 1,
+            AutoButtonColor = false,
+            Text = "",
+            AnchorPoint = center,
+            Position = middle,
+            ClipsDescendants = true,
+            Size = iconOnly and offset(height, height) or dim(1, 0, 1, 0),
+        })
+        local scale = new("UIScale", hit, { Scale = 1 })
+        round(hit, w.Radius)
+        if primary then
+            accentLayer(c, hit, opt.Color)
+        elseif danger then
+            if opt.Color then
+                hit.BackgroundColor3 = opt.Color
+            else
+                bind(c, hit, "BackgroundColor3", "Error")
+            end
+            hit.BackgroundTransparency = 0
+        elseif style == "Secondary" then
+            bind(c, hit, "BackgroundColor3", "Surface")
+            hit.BackgroundTransparency = 0
+        elseif style == "Outline" then
+            stroke(c, hit, "Border", 0.05)
+        end
+        local sheen = frame(hit, 0, { Size = dim(1, 0, 1, 0), BackgroundColor3 = rgb(255, 255, 255) })
+        round(sheen, w.Radius)
+        local face = frame(hit, height)
+        local foreground = (primary or danger) and "OnAccent" or "Text"
+        if icon then
+            local size = math.max(10, math.min(height - 6, opt.IconSize or 17))
+            local props = {
+                AnchorPoint = center,
+                Position = iconOnly and middle or dim(0, size / 2 + 9, 0.5, 0),
+                Size = offset(size, size),
+            }
+            if isImage then
+                props.BackgroundTransparency = 1
+                props.Image = icon
+                props.ScaleType = Enum.ScaleType.Fit
+                local graphic = new("ImageLabel", face, props)
+                if opt.Tint ~= false then bind(c, graphic, "ImageColor3", foreground) end
+            else
+                props.TextColor3 = w.Theme[foreground]
+                props.TextSize = size
+                props.TextXAlignment = xCenter
+                props.Font = w.Bold
+                bind(c, label(c, face, icon, props), "TextColor3", foreground)
+            end
+        end
+        local function buttonText(container, text, left)
+            local title = label(c, container, text, {
+                Font = w.Bold,
+                TextColor3 = w.Theme[foreground],
+                TextXAlignment = xCenter,
+                Size = dim(1, -left - 8, 1, 0),
+                Position = offset(left, 0),
+            })
+            bind(c, title, "TextColor3", foreground)
+        end
+        if not iconOnly then buttonText(face, opt.Text or c.Name, icon and (opt.IconSize or 17) + 14 or 8) end
+
+        local over = false
+        local function highlight()
+            motion(c, sheen, { BackgroundTransparency = over and not c.Loading and 0.91 or 1 }, 0.14)
+        end
+        c:Hover(hit, function(hovered)
+            over = hovered
+            highlight()
+        end)
+
+        local busy, ring, stopSpin, cancelRelease
+        function c:SetLoading(value)
+            if self.Dead then return end
+            value = value == true
+            if self.Loading == value then return end
+            self.Loading = value
+            if value and not busy then
+                busy = frame(hit, height)
+                ring = frame(busy, 0, {
+                    Name = "Spinner",
+                    AnchorPoint = center,
+                    Size = offset(13, 13),
+                    Position = iconOnly and middle or dim(0, 17, 0.5, 0),
+                })
+                round(ring, 7)
+                local spinnerStroke = new("UIStroke", ring, { Thickness = 2 })
+                bind(c, spinnerStroke, "Color", foreground)
+                new("UIGradient", spinnerStroke, { Transparency = NumberSequence.new(0, 1) })
+                if not iconOnly then buttonText(busy, opt.LoadingText or "Working…", 29) end
+            end
+            if busy then busy.Visible = value end
+            face.Visible = not value
+            hit.Interactable = not value
+            highlight()
+            if value and not w.ReduceMotion then
+                stopSpin = c:Every(function(dt)
+                    if w.Visible and not w.ReduceMotion then
+                        ring.Rotation = (ring.Rotation + dt * (opt.SpinSpeed or 300) * w.AnimationSpeed) % 360
+                    end
+                end)
+            elseif stopSpin then
+                stopSpin()
+                stopSpin = nil
+            end
+        end
+        function c:Press()
+            if self.Dead or self.Loading or self:IsDisabled() then return false, "Button unavailable" end
+            if cancelRelease then cancelRelease() end
+            if w.ReduceMotion or opt.Duration == 0 then
+                self:Animate(scale, { Scale = 1 }, 0)
+            else
+                motion(c, scale, { Scale = 0.955 }, 0.065)
+                cancelRelease = self:After((opt.Duration or 0.07) / w.AnimationSpeed, function()
+                    cancelRelease = nil
+                    motion(c, scale, { Scale = 1 }, 0.14)
+                end)
+            end
+            return self:Set(self.Value + 1)
+        end
+        c.Loading = false
+        if opt.Loading then c:SetLoading(true) end
+        c:Click(hit, function()
+            c:Press()
+        end, opt.Ripple ~= false)
+        return finish(c)
+    end
+
+    function Node:AddButton(opt)
+        return action(self, opt, false)
+    end
+
+    function Node:AddIconButton(opt)
+        return action(self, opt, true)
+    end
+
+    function Node:AddLabel(opt)
+        opt = options(opt)
+        local c = static(component(self, "Label", opt, opt.Text or opt.Name or "", textValue))
+        local w = c.Window
+        local text = label(c, c.Root, "", {
+            Size = dim(1, 0, 0, opt.Height or math.max(20, (opt.TextSize or w.TextSize) + 6)),
+            Font = opt.Bold and w.Bold or w.Font,
+            TextXAlignment = opt.Align or Enum.TextXAlignment.Left,
+            TextSize = opt.TextSize or w.TextSize,
+            TextColor3 = opt.Color,
+            RichText = opt.RichText == true,
+        })
+        c.Render = function(v)
+            text.Text = v
+        end
+        return finish(c)
+    end
+
+    function Node:AddParagraph(opt)
+        opt = options(opt)
+        local c = static(component(self, "Paragraph", opt, opt.Text or opt.Name or "", textValue))
+        local w = c.Window
+        if opt.Name and (opt.Text or opt.Default) and opt.Title ~= false then
+            label(c, c.Root, c.Name, { Font = w.Bold, Size = dim(1, 0, 0, w.TextSize + 5) })
+        end
+        local body = prose(c, c.Root, "", {
+            RichText = opt.RichText == true,
+            TextColor3 = opt.Color or w.Theme.Muted,
+            TextSize = opt.TextSize or w.TextSize,
+            TextXAlignment = opt.Align or Enum.TextXAlignment.Left,
+        })
+        if not opt.Color then bind(c, body, "TextColor3", "Muted") end
+        c.Render = function(v)
+            body.Text = v
+        end
+        return finish(c)
+    end
+
+    function Node:AddImage(opt)
+        opt = options(opt)
+        local c = static(component(self, "Image", opt, opt.Image or opt.Name, function(v)
+            local uri, isImage = resolveIcon(v)
+            assert(isImage, "Expected an image URI, asset ID or registered image")
+            return uri
+        end))
+        local image = new("ImageLabel", c.Root, {
+            Name = "Image",
+            BackgroundTransparency = 1,
+            Size = dim(1, 0, 0, opt.Height or 100),
+            ScaleType = opt.ScaleType or Enum.ScaleType.Fit,
+            ImageColor3 = opt.Tint or rgb(255, 255, 255),
+            ImageTransparency = opt.Transparency or 0,
+        })
+        round(image, opt.Radius or c.Window.Radius)
+        c.Render = function(v)
+            image.Image = v
+        end
+        return finish(c)
+    end
+
+    function Node:AddDivider(opt)
+        opt = options(opt)
+        local c = static(component(self, "Divider", opt, opt.Text or opt.Name or "", textValue))
+        local title = caption(c, c.Root, "", { Font = c.Window.Bold, Size = dim(1, 0, 0, c.Window.TextSize + 3) })
+        local line = frame(frame(c.Root, 5), 1, { Position = offset(0, 2), BackgroundTransparency = 0 })
+        bind(c, line, "BackgroundColor3", "Border")
+        c.Render = function(v)
+            title.Text = v
+            title.Visible = v ~= ""
+        end
+        return finish(c)
+    end
+end
+
+-- Text entry, options and nested menus
+do
+    local center = Enum.TextXAlignment.Center
+    local function array(list, what)
+        assert(type(list) == "table", what .. " must be an array")
+        local count = 0
+        for key in pairs(list) do
+            assert(type(key) == "number" and key > 0 and key % 1 == 0, "Invalid " .. what .. " index")
+            count += 1
+        end
+        assert(count == #list, "Missing " .. what .. " entry")
+        for i = 1, count do
+            assert(list[i] ~= nil, "Missing " .. what .. " entry")
+        end
+        return list
+    end
+
+    function Node:AddItems(list)
+        local nodes = {}
+        local ok, reason = pcall(function()
+            for _, spec in ipairs(array(list, "items")) do
+                assert(type(spec) == "table" and type(spec.Type) == "string", "Each item needs a Type")
+                assert(spec.Type ~= "Items", "Wrap nested Items in a group or dropdown")
+                table.insert(nodes, self:Add(spec.Type, spec))
+            end
+        end)
+        if not ok then
+            for _, child in ipairs(nodes) do
+                child:Destroy()
+            end
+            error(reason, 2)
+        end
+        return nodes
+    end
+
+    local function heading(c)
+        local w = c.Window
+        return label(c, c.Root, c.Name, {
+            Name = "Caption",
+            Font = w.Bold,
+            Size = dim(1, 0, 0, w.TextSize + 5),
+        })
+    end
+
+    -- Keep clear and filter affordances outside the editable bounds.
+    local function editor(c, parent, opt, search)
+        local w = c.Window
+        local shell = frame(parent, w.Row, { Name = "Editor", BackgroundTransparency = 0 })
+        round(shell, w.Radius)
+        bind(c, shell, "BackgroundColor3", "Secondary")
+        local outline = new("UIStroke", shell, { Thickness = 1 })
+        local inset = search and 20 or 0
+        if search then
+            local lens = frame(shell, 9, { Position = dim(0, 8, 0.5, -6), Size = offset(9, 9) })
+            round(lens, 6)
+            stroke(c, lens, "Muted", 0)
+            local handle = frame(shell, 2, {
+                Size = offset(6, 2),
+                Rotation = 45,
+                Position = dim(0, 15, 0.5, 3),
+                BackgroundTransparency = 0,
+            })
+            bind(c, handle, "BackgroundColor3", "Muted")
+        end
+        local placeholder = opt.Placeholder or (search and "Search…" or "Enter text…")
+        local input = field(c, shell, {
+            Name = "Input",
+            Text = "",
+            PlaceholderText = opt.Password and "" or placeholder,
+            TextXAlignment = Enum.TextXAlignment.Left,
+            Position = offset(inset, 0),
+            BackgroundTransparency = 1,
+            TextTransparency = opt.Password and 1 or 0,
+        })
+        local mask, clear
+        if opt.Password then
+            input.ShowNativeInput = false
+            mask = label(c, shell, "", {
+                Position = offset(inset + 6, 0),
+                TextColor3 = w.Theme.Muted,
+                ZIndex = 2,
+            })
+        end
+        if opt.Clearable ~= false then
+            clear = button(c, shell, w.Row, {
+                Name = "Clear",
+                Text = "×",
+                TextSize = w.TextSize + 5,
+                Size = offset(w.Row, w.Row),
+                Position = dim(1, -w.Row, 0, 0),
+                BackgroundTransparency = 0.55,
+            })
+        end
+        local focused, invalid = false, false
+        local function paint(t, initial)
+            c:Animate(outline, {
+                Color = invalid and t.Error or (focused and t.Accent or t.Border),
+                Transparency = (invalid or focused) and 0.05 or 0.54,
+            }, 0.14, nil, initial)
+            if mask then mask.TextColor3 = input.Text == "" and t.Muted or t.Text end
+        end
+        c:Paint(paint)
+        c:On(input.Focused, function()
+            focused = true
+            if c:IsDisabled() then
+                input:ReleaseFocus()
+            else
+                paint(w.Theme)
+            end
+        end)
+        c:On(input.FocusLost, function()
+            focused = false
+            paint(w.Theme)
+        end)
+        local function display(text, bad)
+            local show = clear ~= nil and text ~= ""
+            if clear then clear.Visible = show end
+            local pad = inset + (show and w.Row or 0)
+            input.Size = dim(1, -pad, 1, 0)
+            if input.Text ~= text then input.Text = text end
+            if mask then
+                mask.Size = dim(1, -pad - 12, 1, 0)
+                mask.Text = text == "" and placeholder or string.rep("•", utf8.len(text) or 0)
+                mask.TextColor3 = text == "" and w.Theme.Muted or w.Theme.Text
+            end
+            if invalid ~= bad then
+                invalid = bad
+                paint(w.Theme)
+            end
+        end
+        return input, clear, display
+    end
+
+    local function textbox(parent, raw, search)
+        local opt = options(raw)
+        local live = opt.Live == true or (search and opt.Live == nil)
+        local numeric = opt.Numeric or opt.NumericOnly
+        local limit = opt.MaxLength or 1024
+        assert(type(limit) == "number" and limit > 0 and limit % 1 == 0, "Invalid MaxLength")
+        local function validate(v: string)
+            assert(type(v) == "string", "Expected text")
+            local n = utf8.len(v)
+            assert(n and n <= limit, "Invalid UTF-8 or too many characters")
+            if numeric and v ~= "" then
+                local number = tonumber(v)
+                assert(
+                    string.match(v, "^[+-]?%d*%.?%d*$") and number and math.abs(number) < math.huge,
+                    "Enter a number"
+                )
+            end
+            if opt.Validate then
+                local accepted, reason = opt.Validate(v)
+                assert(accepted == true, reason or "Invalid text")
+            end
+            return v
+        end
+        local c = component(parent, search and "Search" or "Textbox", opt, "", validate)
+        if opt.Password or (search and opt.Persistent ~= true) then c.Persistent = false end
+        if opt.ShowLabel == true or (not search and opt.ShowLabel ~= false) then heading(c) end
+        local input, clear, display = editor(c, c.Root, opt, search)
+        c.Input = input
+        local note = label(c, c.Root, "", {
+            Name = "Error",
+            Visible = false,
+            TextSize = math.max(10, c.Window.TextSize - 1),
+            Size = dim(1, 0, 0, c.Window.TextSize + 4),
+            TextColor3 = c.Window.Theme.Error,
+        })
+        bind(c, note, "TextColor3", "Error")
+        local draft = c.Value
+        local function show(text, message)
+            draft = text
+            display(text, message ~= nil)
+            note.Text, note.Visible = message or "", message ~= nil
+        end
+        c.Render = function(v)
+            show(v)
+        end
+        local function submit(text, final)
+            local success, err = c:Set(text)
+            if c.Dead then return success, err end
+            if not success then
+                local hint = opt.ErrorText or (numeric and "Enter a valid number" or "Check this value")
+                show(final and c.Value or text, final and hint or nil)
+            elseif c.Value == text then
+                show(text)
+            end
+            return success, err
+        end
+        function c:Focus()
+            if not self.Dead and not self:IsDisabled() then input:CaptureFocus() end
+        end
+        function c:Clear()
+            if self.Dead then return false, "Destroyed" end
+            return submit("", true)
+        end
+        if clear then c:Click(clear, function()
+            c:Clear()
+        end) end
+        c:On(input:GetPropertyChangedSignal("Text"), function()
+            local text = input.Text
+            if draft == text then return end
+            if c:IsDisabled() then
+                show(c.Value)
+                return
+            end
+            local n = utf8.len(text)
+            if not n then
+                show(draft)
+                return
+            end
+            if n > limit then text = string.sub(text, 1, utf8.offset(text, limit + 1) - 1) end
+            if numeric and not text:match("^[+-]?%d*%.?%d*$") then
+                show(draft, "Use digits and a decimal point")
+                return
+            end
+            show(text)
+            if live then submit(text, false) end
+        end)
+        c:On(input.FocusLost, function()
+            if c:IsDisabled() then
+                show(c.Value)
+            elseif input.Text ~= c.Value then
+                submit(input.Text, true)
+            else
+                show(c.Value)
+            end
+        end)
+        return finish(c)
+    end
+
+    function Node:AddTextbox(opt)
+        return textbox(self, opt, false)
+    end
+    function Node:AddSearch(opt)
+        return textbox(self, opt, true)
+    end
+
+    -- Match by stable string value so labels and icons can change at runtime.
+    local function parseChoices(list)
+        local items, index = {}, {}
+        for _, raw in ipairs(array(list, "options")) do
+            local item = type(raw) == "string" and { Value = raw } or copy(raw)
+            assert(type(item) == "table" and type(item.Value) == "string" and item.Value ~= "", "Invalid option")
+            assert(not index[item.Value], "Duplicate option " .. item.Value)
+            item.Label = item.Label or item.Value
+            assert(type(item.Label) == "string", "Invalid option label")
+            if item.Color then assert(typeof(item.Color) == "Color3", "Invalid option color") end
+            if item.Icon then
+                if type(item.Icon) == "number" then item.Icon = "rbxassetid://" .. item.Icon end
+                assert(type(item.Icon) == "string", "Invalid option icon")
+            end
+            table.insert(items, item)
+            index[item.Value] = item
+        end
+        return items, index
+    end
+
+    local function selection(parent, raw, chips)
+        local supplied = options(raw)
+        local opt = table.clone(supplied)
+        local multi = chips or opt.Multi == true
+        local data = { dirty = true, selected = {}, rows = {} }
+        data.items, data.index = parseChoices(opt.Options or {})
+        local function validate(value)
+            if not multi then
+                assert(type(value) == "string" and (value == "" or data.index[value]), "Unknown option")
+                return value
+            end
+            local seen = {}
+            for _, key in ipairs(array(value, "selection")) do
+                assert(data.index[key] and not seen[key], "Unknown or repeated option")
+                seen[key] = true
+            end
+            return table.clone(value)
+        end
+        local c = component(parent, chips and "Chips" or "Dropdown", opt, multi and {} or "", validate)
+        local function keep(value)
+            if not multi then return data.index[value] and value or "" end
+            local result = {}
+            for _, key in ipairs(value) do
+                if data.index[key] then table.insert(result, key) end
+            end
+            return result
+        end
+        function c:GetOptions()
+            return copy(data.items)
+        end
+        function c:SetOptions(list, silent)
+            if self.Dead then return false, "Destroyed" end
+            local ok, items, index = pcall(parseChoices, list)
+            if not ok then return false, items end
+            data.items, data.index, data.dirty = items, index, true
+            opt.Options = copy(list)
+            self.Default = keep(self.Default)
+            local value = keep(self.Value)
+            if not same(value, self.Value) then return self:Set(value, silent) end
+            self.Render(value, true)
+            return true
+        end
+        function data.choose(key)
+            if multi then
+                local nextValue = c:Get()
+                local i = table.find(nextValue, key)
+                if i then
+                    table.remove(nextValue, i)
+                else
+                    table.insert(nextValue, key)
+                end
+                c:Set(nextValue)
+            elseif c:Set(key) and not c.Dead and opt.CloseOnSelect ~= false then
+                c:SetOpen(false)
+            end
+        end
+        local function render(value, initial)
+            table.clear(data.selected)
+            if multi then
+                for _, key in ipairs(value) do
+                    data.selected[key] = true
+                end
+            else
+                data.selected[value] = true
+            end
+            if data.dirty then
+                data.dirty = false
+                data.build()
+            else
+                for key, update in pairs(data.rows) do
+                    update(data.selected[key] == true, initial)
+                end
+            end
+        end
+        return c, opt, data, render
+    end
+
+    -- A page owns its rows and all transient events, including custom renderers.
+    local function pageScope(c, data)
+        if data.scope then data.scope:Destroy() end
+        table.clear(data.rows)
+        data.scope = c:ChildScope()
+        return data.scope
+    end
+
+    local function choiceButton(c, data, parent, item, size, chips)
+        local opt, w, scope = c.Options, c.Window, data.scope
+        local outlined = chips and opt.Style == "Outline"
+        local radius = chips and (opt.Radius or (opt.Style ~= "Box" and math.floor(size.Y.Offset / 2))) or w.Radius
+        local row = new("TextButton", parent, {
+            Name = "Option_" .. item.Value,
+            Size = size,
+            AutoButtonColor = false,
+            Text = "",
+            Selectable = not item.Disabled,
+            Active = not item.Disabled,
+        })
+        round(row, radius)
+        local border = new("UIStroke", row, { ApplyStrokeMode = Enum.ApplyStrokeMode.Border })
+        local pad = chips and 9 or 8
+        local content = frame(row, 0, {
+            Name = "Content",
+            Position = offset(pad, 0),
+            Size = dim(1, -(chips and 2 * pad or 34), 1, 0),
+            ClipsDescendants = true,
+        })
+        local check, text
+        if not chips then
+            check = label(scope, row, "✓", {
+                Font = w.Bold,
+                TextXAlignment = center,
+                TextSize = w.TextSize + 1,
+                TextColor3 = w.Theme.Text,
+                Position = dim(1, -25, 0, 0),
+                Size = dim(0, 22, 1, 0),
+            })
+        end
+        local custom = false
+        if opt.RenderOption then
+            local owner = scope:ChildScope()
+            local surface = owner:Give(frame(content, 0, { Size = dim(1, 0, 1, 0) }))
+            custom = safe(opt.RenderOption, surface, copy(item), owner, c)
+            if not custom then owner:Destroy() end
+        end
+        if not custom then
+            local inset = 0
+            if item.Icon then
+                new("ImageLabel", content, {
+                    Image = item.Icon,
+                    BackgroundTransparency = 1,
+                    Size = offset(16, 16),
+                    Position = dim(0, 0, 0.5, -8),
+                    ScaleType = Enum.ScaleType.Fit,
+                    ImageTransparency = item.Disabled and 0.6 or 0,
+                })
+                inset = 21
+            elseif item.Color and not chips then
+                local dot = frame(content, 12, {
+                    BackgroundTransparency = 0,
+                    BackgroundColor3 = item.Color,
+                    Size = offset(12, 12),
+                    Position = dim(0, 0, 0.5, -6),
+                })
+                round(dot, 4)
+                inset = 18
+            end
+            text = label(scope, content, item.Label, {
+                TextXAlignment = chips and center or Enum.TextXAlignment.Left,
+                Position = offset(inset, 0),
+                Size = dim(1, -inset, 1, 0),
+                TextColor3 = w.Theme.Text,
+                Font = chips and w.Bold or w.Font,
+                TextSize = chips and math.max(10, w.TextSize - 1) or w.TextSize,
+            })
+        end
+        local on, hover = data.selected[item.Value] == true, false
+        local function paint(t, initial)
+            local accent = (chips and item.Color) or opt.Color or t.Accent
+            local base = hover and t.Hover or t.Surface
+            local fill = on and (outlined and base:Lerp(accent, 0.18) or accent) or base
+            if hover and on then fill = fill:Lerp(t.Text, 0.08) end
+            local ink = on and not outlined and t.OnAccent or t.Text
+            if on and not outlined and (opt.Color or (chips and item.Color)) then
+                local brightness = 0.213 * fill.R + 0.715 * fill.G + 0.072 * fill.B
+                ink = brightness > 0.54 and rgb(10, 15, 24) or rgb(255, 255, 255)
+            end
+            if item.Disabled then
+                ink = t.Disabled
+                fill = fill:Lerp(t.Background, 0.68)
+            end
+            scope:Animate(row, { BackgroundColor3 = fill }, 0.15, nil, initial)
+            scope:Animate(border, {
+                Color = on and accent or t.Border,
+                Transparency = outlined and (on and 0.05 or 0.32) or (hover and 0.4 or 1),
+            }, 0.15, nil, initial)
+            if text then scope:Animate(text, { TextColor3 = ink }, 0.15, nil, initial) end
+            if check then
+                scope:Animate(check, { TextColor3 = ink, TextTransparency = on and 0 or 1 }, 0.13, nil, initial)
+            end
+        end
+        scope:Paint(paint)
+        if not item.Disabled then
+            scope:Hover(row, function(inside)
+                hover = inside
+                paint(w.Theme)
+            end)
+            scope:Click(row, function()
+                if not c:IsDisabled() then data.choose(item.Value) end
+            end, true)
+        end
+        data.rows[item.Value] = function(selected, initial)
+            if on ~= selected then
+                on = selected
+                paint(w.Theme, initial)
+            end
+        end
+        return row
+    end
+
+    function Node:AddChips(raw)
+        local c, opt, data, render = selection(self, raw, true)
+        local w = c.Window
+        local wrap = opt.Wrap ~= false
+        local h = w.Touch and w.Row or math.max(w.Row - 5, w.TextSize + 10)
+        if opt.ShowLabel ~= false then heading(c) end
+        local holder = frame(c.Root, 0, { AutomaticSize = Enum.AutomaticSize.Y })
+        function data.build()
+            local owner = pageScope(c, data)
+            local strip
+            if wrap then
+                strip = frame(holder, 0, { AutomaticSize = Enum.AutomaticSize.Y })
+            else
+                strip = new("ScrollingFrame", holder, {
+                    BackgroundTransparency = 1,
+                    Size = dim(1, 0, 0, h + 5),
+                    CanvasSize = offset(0, 0),
+                    ScrollBarThickness = 2,
+                    ScrollingDirection = Enum.ScrollingDirection.X,
+                })
+                bind(owner, strip, "ScrollBarImageColor3", "Muted")
+            end
+            owner:Give(strip)
+            local layout = new("UIListLayout", strip, {
+                SortOrder = Enum.SortOrder.LayoutOrder,
+                Padding = UDim.new(0, 5),
+                Wraps = wrap,
+                FillDirection = Enum.FillDirection.Horizontal,
+            })
+            local measure = game:GetService("TextService")
+            local widths, length = {}, 0
+            for _, item in ipairs(data.items) do
+                local bounds =
+                    measure:GetTextSize(item.Label, math.max(10, w.TextSize - 1), w.Bold, Vector2.new(10000, h))
+                local width = math.max(w.Row, math.ceil(bounds.X) + 22 + (item.Icon and 21 or 0))
+                local row = choiceButton(c, data, strip, item, offset(width, h), true)
+                widths[row] = width
+                length += width + 5
+            end
+            if wrap then
+                local lastWidth = nil
+                local function resize()
+                    local available = math.floor(strip.AbsoluteSize.X / c:PixelScale())
+                    if available <= 0 or available == lastWidth then return end
+                    lastWidth = available
+                    for row, width in pairs(widths) do
+                        row.Size = offset(math.min(width, available), h)
+                    end
+                end
+                owner:On(strip:GetPropertyChangedSignal("AbsoluteSize"), resize)
+                resize()
+            else
+                strip.CanvasSize = offset(math.max(0, length - layout.Padding.Offset), 0)
+            end
+        end
+        c.Render = render
+        return finish(c)
+    end
+
+    function Node:AddDropdown(raw)
+        local perPage = options(raw).MaxVisible or 6
+        assert(
+            type(perPage) == "number" and perPage >= 1 and perPage % 1 == 0,
+            "MaxVisible must be a positive integer"
+        )
+        local c, opt, data, render = selection(self, raw, false)
+        local w = c.Window
+        local captionHeight = w.TextSize + 4
+        local head = button(c, c.Root, w.Row, { Name = "Disclosure" })
+        local title = label(c, head, c.Name, { Position = offset(8, 0), Size = dim(1, -33, 1, 0), Font = w.Bold })
+        local summary = label(c, head, "", {
+            Name = "Selection",
+            Position = offset(8, captionHeight + 4),
+            Size = dim(1, -33, 0, captionHeight),
+            TextSize = math.max(w.TextSize - 1, 10),
+            TextColor3 = w.Theme.Muted,
+        })
+        bind(c, summary, "TextColor3", "Muted")
+        local arrow = label(c, head, "›", {
+            Position = dim(1, -26, 0.5, -11),
+            Size = offset(22, 22),
+            TextSize = w.TextSize + 8,
+            TextXAlignment = center,
+            Font = w.Bold,
+        })
+        local clip = frame(c.Root, 0, { Name = "Drawer", Visible = false })
+        local content = stack(clip, 5)
+        local picker = stack(content, 4)
+        local page, query = 1, ""
+        local matches = {}
+        local filter, clear, display
+        if opt.Searchable then
+            filter, clear, display =
+                editor(c, picker, { Placeholder = opt.SearchPlaceholder or "Find an option…" }, true)
+            c.SearchInput = filter
+            display("", false)
+        end
+        local rows = stack(picker, 0)
+        local nav = frame(picker, w.Row, { Visible = false })
+        local back = button(c, nav, w.Row, { Text = "‹", TextSize = w.TextSize + 6, Size = offset(w.Row, w.Row) })
+        local forward = button(c, nav, w.Row, {
+            Text = "›",
+            TextSize = w.TextSize + 6,
+            Size = offset(w.Row, w.Row),
+            Position = dim(1, -w.Row, 0, 0),
+        })
+        local counter = label(c, nav, "", {
+            Size = dim(1, -2 * w.Row, 1, 0),
+            Position = offset(w.Row, 0),
+            TextXAlignment = center,
+            TextColor3 = w.Theme.Muted,
+        })
+        bind(c, counter, "TextColor3", "Muted")
+
+        -- Only the current option page is rendered. Rebuilding the list cannot
+        -- replace controls below it or route nested clicks to the disclosure.
+        c.Body = stack(content, w.Options.Spacing or 6)
+        local function drawPage()
+            local owner = pageScope(c, data)
+            local pageRows = owner:Give(stack(rows, 3))
+            local total = math.max(1, math.ceil(#matches / perPage))
+            page = math.clamp(page, 1, total)
+            nav.Visible = total > 1
+            counter.Text = ("%d / %d"):format(page, total)
+            if not picker.Visible then return end
+            if #matches == 0 then
+                local empty = label(owner, pageRows, #data.items == 0 and "No options" or "No matches", {
+                    Size = dim(1, 0, 0, w.Row),
+                    TextXAlignment = center,
+                    TextColor3 = w.Theme.Muted,
+                })
+                bind(owner, empty, "TextColor3", "Muted")
+            else
+                for i = (page - 1) * perPage + 1, math.min(#matches, page * perPage) do
+                    choiceButton(c, data, pageRows, matches[i], dim(1, 0, 0, w.Row), false)
+                end
+            end
+        end
+        function data.build()
+            table.clear(matches)
+            local search = string.lower(query)
+            for _, item in ipairs(data.items) do
+                if
+                    search == ""
+                    or string.find(string.lower(item.Label), search, 1, true)
+                    or string.find(string.lower(item.Value), search, 1, true)
+                then
+                    table.insert(matches, item)
+                end
+            end
+            picker.Visible = opt.Options ~= nil
+            summary.Visible = picker.Visible
+            if summary.Visible then
+                head.Size = dim(1, 0, 0, math.max(w.Row, 2 * captionHeight + 8))
+                title.Size, title.Position = dim(1, -33, 0, captionHeight), offset(8, 4)
+            end
+            drawPage()
+        end
+        c:Click(back, function()
+            page = page == 1 and math.ceil(#matches / perPage) or page - 1
+            drawPage()
+        end)
+        c:Click(forward, function()
+            page = page >= math.ceil(#matches / perPage) and 1 or page + 1
+            drawPage()
+        end)
+        function c:SetQuery(text)
+            if self.Dead or type(text) ~= "string" then return false end
+            if text ~= query then
+                page, query = 1, text
+                if display then display(text, false) end
+                data.build()
+            end
+            return true
+        end
+        if filter then
+            c:On(filter:GetPropertyChangedSignal("Text"), function()
+                if c:IsDisabled() then
+                    display(query, false)
+                else
+                    c:SetQuery(filter.Text)
+                end
+            end)
+            c:Click(clear, function()
+                c:SetQuery("")
+            end)
+        end
+        function c:SetOpen(open, instant)
+            if self.Dead then return end
+            self.Expanded = open == true
+            self:Animate(arrow, { Rotation = self.Expanded and 90 or 0 }, nil, nil, instant)
+            self:Fold(clip, content, self.Expanded, instant)
+        end
+        c:Click(head, function()
+            c:SetOpen(not c.Expanded)
+        end)
+        c.Render = function(value, initial)
+            render(value, initial)
+            local names = {}
+            if opt.Multi == true then
+                for _, key in ipairs(value) do
+                    table.insert(names, data.index[key].Label)
+                end
+            elseif value ~= "" then
+                names[1] = data.index[value].Label
+            end
+            summary.Text = #names == 0 and (opt.Placeholder or "Choose…") or table.concat(names, ", ")
+        end
+        local ok, result = pcall(function()
+            c.Items = c:AddItems(opt.Items or {})
+            finish(c)
+            c:SetOpen(opt.Open == true or opt.Expanded == true, true)
+            return c
+        end)
+        if not ok then
+            c:Destroy()
+            error(result, 2)
+        end
+        return result
+    end
+end
+
+-- HSV picker. The editor is created on first expansion, leaving only a live swatch when collapsed.
+do
+    local white, black = rgb(255, 255, 255), rgb(0, 0, 0)
+    local swatches = {
+        rgb(255, 90, 120),
+        rgb(255, 175, 57),
+        rgb(65, 215, 145),
+        rgb(50, 195, 235),
+        rgb(54, 115, 255),
+        rgb(163, 114, 255),
+    }
+
+    local function unit(v)
+        return type(v) == "number" and v >= 0 and v <= 1
+    end
+
+    local function checkColor(v)
+        assert(
+            typeof(v) == "Color3" and unit(v.R) and unit(v.G) and unit(v.B),
+            "Expected a Color3 in the sRGB range"
+        )
+        return v
+    end
+
+    local function toByte(v)
+        return math.round(v * 255)
+    end
+
+    local function parseHex(text)
+        if type(text) ~= "string" then return nil end
+        local hex = text:match("^%s*#?(%x+)%s*$")
+        if not hex then return nil end
+        if #hex == 3 then hex = hex:gsub("%x", "%0%0") end
+        if #hex ~= 6 then return nil end
+        return rgb(tonumber(hex:sub(1, 2), 16), tonumber(hex:sub(3, 4), 16), tonumber(hex:sub(5, 6), 16))
+    end
+
+    local function marker(parent, size)
+        local mark = frame(parent, 0, {
+            Size = offset(size, size),
+            AnchorPoint = Vector2.new(0.5, 0.5),
+            BackgroundColor3 = black,
+            BackgroundTransparency = 0.88,
+        })
+        round(mark, size)
+        new("UIStroke", mark, { Color = black, Thickness = 2.5, Transparency = 0.48 })
+        local rim = frame(mark, 0, {
+            Size = dim(1, 0, 1, 0),
+            BackgroundColor3 = white,
+            BackgroundTransparency = 1,
+        })
+        round(rim, size)
+        new("UIStroke", rim, { Color = white, Thickness = 1.5 })
+        return mark
+    end
+
+    -- Two lightness levels on the backing make partially transparent colors legible on any theme.
+    local function backing(parent, radius)
+        parent.BackgroundTransparency = 0
+        parent.BackgroundColor3 = white
+        round(parent, radius)
+        local light, dark = rgb(205, 211, 222), rgb(45, 50, 63)
+        new("UIGradient", parent, {
+            Color = ColorSequence.new({
+                ColorSequenceKeypoint.new(0, dark),
+                ColorSequenceKeypoint.new(0.499, dark),
+                ColorSequenceKeypoint.new(0.5, light),
+                ColorSequenceKeypoint.new(1, light),
+            }),
+        })
+        local paint = frame(parent, 0, { Size = dim(1, 0, 1, 0), BackgroundTransparency = 0 })
+        round(paint, radius)
+        return paint
+    end
+
+    function Node:AddColorpicker(opt)
+        opt = options(opt)
+        local presets = table.clone(opt.Presets or swatches)
+        for _, color in ipairs(presets) do
+            checkColor(color)
+        end
+        local fade = opt.Transparency or 0
+        local speed = opt.RainbowSpeed or 0.1
+        local duration = opt.Duration or 0.16
+        local padHeight = opt.PadHeight or (self.Window.Touch and 132 or 100)
+        assert(unit(fade), "Transparency must be between 0 and 1")
+        assert(type(speed) == "number" and speed > 0 and speed < math.huge, "RainbowSpeed must be positive")
+        assert(type(duration) == "number" and duration >= 0 and duration < math.huge, "Invalid Duration")
+        assert(
+            type(padHeight) == "number" and padHeight >= 48 and padHeight < math.huge,
+            "PadHeight must be at least 48"
+        )
+        local c = component(self, "Colorpicker", opt, self.Window.Theme.Accent, checkColor)
+        local w = c.Window
+        c.DefaultTransparency, c.DefaultRainbow = fade, opt.Rainbow == true
+        c.Transparency, c.Rainbow, c.Expanded = fade, false, false
+        local h, s, v = c.Value:ToHSV()
+        local live, stopCycle, edit = false, nil, nil
+        local row = button(c, c.Root, w.Row)
+        label(c, row, c.Name, {
+            Position = offset(9, 0),
+            Size = dim(1, -73, 1, 0),
+        })
+        local sample = backing(
+            frame(row, 0, {
+                Size = dim(0, 32, 1, -12),
+                Position = dim(1, -58, 0, 6),
+            }),
+            math.max(0, w.Radius - 1)
+        )
+        local arrow = label(c, row, "›", {
+            Position = dim(1, -25, 0, 0),
+            Size = dim(0, 22, 1, 0),
+            TextXAlignment = Enum.TextXAlignment.Center,
+            TextSize = w.TextSize + 6,
+        })
+
+        function c:GetHex()
+            local color = self.Value
+            return string.format("#%02X%02X%02X", toByte(color.R), toByte(color.G), toByte(color.B))
+        end
+
+        local function redraw(instant)
+            local color = c.Value
+            c:Animate(sample, {
+                BackgroundColor3 = color,
+                BackgroundTransparency = c.Transparency,
+            }, duration, nil, instant)
+            if c.Expanded then edit.draw(color, instant) end
+        end
+
+        c.Render = function(color, initial)
+            local hue, sat, val = color:ToHSV()
+            -- Hold the last useful hue at gray, and saturation at black. The red endpoints
+            -- represent the same color, so dragging to the right edge must not wrap the knob.
+            if sat > 0 and not (h == 1 and hue == 0) then h = hue end
+            if val > 0 then s = sat end
+            v = val
+            redraw(initial or live or c.Rainbow)
+        end
+
+        function c:SetTransparency(amount, silent)
+            if self.Dead then return false, "Picker destroyed" end
+            if not unit(amount) then return false, "Expected a value between 0 and 1" end
+            if amount == self.Transparency then return true end
+            self.Transparency = amount
+            redraw(live)
+            if not silent then self:Emit(self.Value, self) end
+            return true
+        end
+
+        function c:SetRainbow(enabled, silent)
+            if self.Dead then return false, "Picker destroyed" end
+            if type(enabled) ~= "boolean" then return false, "Expected a boolean" end
+            if self.Rainbow == enabled then return true end
+            self.Rainbow = enabled
+            if stopCycle then
+                stopCycle()
+                stopCycle = nil
+            end
+            if enabled then
+                local elapsed = 0
+                stopCycle = self:Every(function(dt)
+                    if self.Dead or not self.Rainbow then return false end
+                    if edit and edit.focus then return true end
+                    elapsed += dt
+                    if elapsed < 1 / 30 then return true end
+                    h = (h + elapsed * speed) % 1
+                    elapsed = 0
+                    self:Set(Color3.fromHSV(h, math.max(s, 0.65), math.max(v, 0.8)))
+                    return true
+                end)
+            end
+            redraw(false)
+            if not silent then self:Emit(self.Value, self) end
+            return true
+        end
+
+        local function apply(color, amount, rainbow, silent)
+            if c.Dead then return false, "Picker destroyed" end
+            local changed = color ~= c.Value or amount ~= c.Transparency or rainbow ~= c.Rainbow
+            local ok, err = c:Set(color, true)
+            if not ok then return false, err end
+            c:SetTransparency(amount, true)
+            c:SetRainbow(rainbow, true)
+            if not silent and changed then c:Emit(c.Value, c) end
+            return true
+        end
+
+        function c:Reset(silent)
+            return apply(self.Default, self.DefaultTransparency, self.DefaultRainbow, silent)
+        end
+
+        function c:SetHex(text, silent)
+            local color = parseHex(text)
+            if not color then return false, "Expected #RGB or #RRGGBB" end
+            return apply(color, self.Transparency, false, silent)
+        end
+
+        function c:CopyColor()
+            if self.Dead then return false, "Picker destroyed" end
+            Library.Clipboard.Color = { Color = self.Value, Transparency = self.Transparency }
+            return true
+        end
+
+        function c:PasteColor(silent)
+            local data = Library.Clipboard.Color
+            if type(data) ~= "table" or not unit(data.Transparency) or typeof(data.Color) ~= "Color3" then
+                return false, "No copied color"
+            end
+            return apply(data.Color, data.Transparency, false, silent)
+        end
+
+        local function buildEditor()
+            local clip = frame(c.Root, 0, { ClipsDescendants = true })
+            local body = stack(clip, 4)
+            edit = { clip = clip, body = body }
+            local small = math.min(w.TextSize, 13)
+            local center = Enum.TextXAlignment.Center
+            local fields = {}
+            local alphaBox, alphaFill, alphaMark
+            local function entry(parent, props, commit)
+                props.TextSize = small
+                props.TextXAlignment = center
+                local input = field(c, parent, props)
+                c:On(input.Focused, function()
+                    if c:IsDisabled() then
+                        input:ReleaseFocus()
+                        return
+                    end
+                    edit.focus = input
+                end)
+                c:On(input.FocusLost, function()
+                    if edit.focus == input then edit.focus = nil end
+                    if not c:IsDisabled() then commit(input.Text) end
+                    if not c.Dead then edit.syncText(c.Value) end
+                end)
+                return input
+            end
+            local function positionOn(target, p)
+                local size = target.AbsoluteSize
+                local delta = p - target.AbsolutePosition
+                return math.clamp(delta.X / math.max(size.X, 1), 0, 1),
+                    math.clamp(delta.Y / math.max(size.Y, 1), 0, 1)
+            end
+            local function pick()
+                local color = Color3.fromHSV(h, s, v)
+                local changed = color ~= c.Value or c.Rainbow
+                live = true
+                apply(color, c.Transparency, false, true)
+                live = false
+                if not changed then
+                    -- Moving hue on gray changes marker position but leaves RGB identical.
+                    redraw(true)
+                else
+                    c:Emit(c.Value, c)
+                end
+            end
+
+            local padRow = frame(body, padHeight + 10)
+            local planeBase = frame(padRow, padHeight, {
+                Position = offset(6, 5),
+                Size = dim(1, -12, 0, padHeight),
+                BackgroundTransparency = 0,
+            })
+            round(planeBase, w.Radius)
+            for i, color in ipairs({ white, black }) do
+                local plane = frame(planeBase, 0, {
+                    Size = dim(1, 0, 1, 0),
+                    BackgroundColor3 = color,
+                    BackgroundTransparency = 0,
+                })
+                round(plane, w.Radius)
+                new("UIGradient", plane, {
+                    Rotation = if i == 1 then 0 else 90,
+                    Transparency = if i == 1 then NumberSequence.new(0, 1) else NumberSequence.new(1, 0),
+                })
+            end
+            local cross = marker(planeBase, 10)
+            c:Drag(padRow, function(p)
+                local x, y = positionOn(planeBase, p)
+                s, v = x, 1 - y
+                pick()
+            end)
+
+            local railHeight = w.Touch and 36 or 22
+            local hueRow = frame(body, railHeight)
+            local hueBar = frame(hueRow, 10, {
+                Size = dim(1, -12, 0, 10),
+                Position = dim(0, 6, 0.5, -5),
+                BackgroundTransparency = 0,
+                BackgroundColor3 = white,
+            })
+            round(hueBar, 5)
+            local spectrum = {}
+            for i = 0, 6 do
+                table.insert(spectrum, ColorSequenceKeypoint.new(i / 6, Color3.fromHSV(i / 6, 1, 1)))
+            end
+            new("UIGradient", hueBar, { Color = ColorSequence.new(spectrum) })
+            local hueMark = marker(hueBar, 12)
+            c:Drag(hueRow, function(p)
+                h = positionOn(hueBar, p)
+                pick()
+            end)
+
+            if opt.ShowTransparency ~= false then
+                local alphaRow = frame(body, w.Row)
+                label(c, alphaRow, "Fade", { Size = dim(0, 32, 1, 0), TextSize = small })
+                local area = frame(alphaRow, w.Row, { Position = offset(32, 0), Size = dim(1, -84, 1, 0) })
+                local track = frame(area, 10, {
+                    Size = dim(1, -12, 0, 10),
+                    Position = dim(0, 6, 0.5, -5),
+                })
+                alphaFill = backing(track, 5)
+                new("UIGradient", alphaFill, { Transparency = NumberSequence.new(0, 1) })
+                alphaMark = marker(track, 12)
+                c:Drag(area, function(p)
+                    local amount = positionOn(track, p)
+                    local changed = amount ~= c.Transparency
+                    live = true
+                    c:SetTransparency(amount, true)
+                    live = false
+                    if changed then c:Emit(c.Value, c) end
+                end)
+                alphaBox = entry(alphaRow, {
+                    Position = dim(1, -48, 0, 0),
+                    Size = dim(0, 48, 1, 0),
+                }, function(text)
+                    local percent = tonumber((text:gsub("%%%s*$", "")))
+                    if percent then c:SetTransparency(percent / 100) end
+                end)
+            end
+
+            if opt.ShowRGB ~= false then
+                local channels = frame(body, w.Row)
+                for i, key in ipairs({ "R", "G", "B" }) do
+                    local part = frame(channels, w.Row, {
+                        Position = dim((i - 1) / 3, 0, 0, 0),
+                        Size = dim(1 / 3, -2, 1, 0),
+                    })
+                    label(c, part, key, { Size = dim(0, 15, 1, 0), TextSize = small, TextXAlignment = center })
+                    fields[i] = entry(part, {
+                        Position = offset(15, 0),
+                        Size = dim(1, -15, 1, 0),
+                    }, function(text)
+                        local n = tonumber(text)
+                        if n and n >= 0 and n <= 255 then
+                            local values = { c.Value.R, c.Value.G, c.Value.B }
+                            values[i] = math.round(n) / 255
+                            apply(Color3.new(values[1], values[2], values[3]), c.Transparency, false)
+                        end
+                    end)
+                end
+            end
+
+            local tools = frame(body, w.Row)
+            local hex = entry(tools, { Size = dim(1, -102, 1, 0) }, function(text)
+                c:SetHex(text)
+            end)
+            local function action(name, shift, work, success, failure)
+                local key = button(c, tools, w.Row, {
+                    Position = dim(1, shift, 0, 0),
+                    Size = dim(0, 47, 1, 0),
+                    Text = name,
+                    TextSize = small - 1,
+                })
+                local cancel
+                c:Click(key, function()
+                    local ok = work()
+                    if c.Dead then return end
+                    if cancel then cancel() end
+                    key.Text = if ok then success else failure
+                    cancel = c:After(0.9, function()
+                        key.Text = name
+                    end)
+                end)
+            end
+            action("Copy", -98, function()
+                return c:CopyColor()
+            end, "Copied", "Error")
+            action("Paste", -47, function()
+                return c:PasteColor()
+            end, "Done", "Empty")
+
+            if opt.ShowPresets ~= false then
+                local count = w.Touch and 5 or 6
+                for first = 1, #presets, count do
+                    local line = frame(body, if w.Touch then 40 else 26)
+                    local n = math.min(count, #presets - first + 1)
+                    for i = 1, n do
+                        local color = presets[first + i - 1]
+                        local swatch = button(c, line, 0, {
+                            Position = dim((i - 1) / n, 2, 0, 2),
+                            Size = dim(1 / n, -4, 1, -4),
+                            BackgroundColor3 = color,
+                        })
+                        c:Click(swatch, function()
+                            apply(color, c.Transparency, false)
+                        end, false)
+                    end
+                end
+            end
+
+            local cycle = button(c, body, w.Row, { Text = "Rainbow" })
+            local dot = frame(cycle, 10, {
+                Position = dim(0, 10, 0.5, -5),
+                Size = offset(10, 10),
+                BackgroundTransparency = 0,
+                BackgroundColor3 = white,
+            })
+            round(dot, 5)
+            new("UIGradient", dot, { Color = ColorSequence.new(spectrum) })
+            local active = stroke(c, cycle, "Accent", 1)
+            c:Click(cycle, function()
+                c:SetRainbow(not c.Rainbow)
+            end)
+            local function sync(input, text)
+                if input and edit.focus ~= input and input.Text ~= text then input.Text = text end
+            end
+            function edit.syncText(color)
+                sync(fields[1], tostring(toByte(color.R)))
+                sync(fields[2], tostring(toByte(color.G)))
+                sync(fields[3], tostring(toByte(color.B)))
+                sync(alphaBox, tostring(math.round(c.Transparency * 100)) .. "%")
+                sync(hex, c:GetHex())
+            end
+            local shown
+            function edit.draw(color, instant)
+                edit.syncText(color)
+                planeBase.BackgroundColor3 = Color3.fromHSV(h, 1, 1)
+                c:Animate(cross, { Position = dim(s, 0, 1 - v, 0) }, duration, nil, instant)
+                c:Animate(hueMark, { Position = dim(h, 0, 0.5, 0) }, duration, nil, instant)
+                if alphaFill then
+                    alphaFill.BackgroundColor3 = color
+                    c:Animate(alphaMark, { Position = dim(c.Transparency, 0, 0.5, 0) }, duration, nil, instant)
+                end
+                if shown ~= c.Rainbow then
+                    shown = c.Rainbow
+                    cycle.Text = if shown then "Rainbow  ·  On" else "Rainbow  ·  Off"
+                    if active then
+                        c:Animate(active, { Transparency = if shown then 0.05 else 1 }, duration, nil, instant)
+                    end
+                end
+            end
+        end
+
+        function c:SetExpanded(open, instant)
+            if self.Dead or type(open) ~= "boolean" then return false end
+            if open == self.Expanded then return true end
+            if not edit then buildEditor() end
+            if not open and edit.focus then edit.focus:ReleaseFocus() end
+            if self.Dead then return false end
+            self.Expanded = open
+            if open then edit.draw(self.Value, true) end
+            self:Animate(arrow, { Rotation = if open then 90 else 0 }, duration, nil, instant)
+            self:Fold(edit.clip, edit.body, open, instant)
+            return true
+        end
+
+        c:Click(row, function()
+            c:SetExpanded(not c.Expanded)
+        end)
+        if c.DefaultRainbow then c:SetRainbow(true, true) end
+        if opt.Expanded then c:SetExpanded(true, true) end
+        return finish(c)
+    end
+end
+
+-- Keyboard and mouse binding editor. Only the window owns global input connections.
+do
+    local modes = { Hold = "Toggle", Toggle = "Always", Always = "Hold" }
+    local mouse = {
+        [Enum.UserInputType.MouseButton1] = "M1",
+        [Enum.UserInputType.MouseButton2] = "M2",
+        [Enum.UserInputType.MouseButton3] = "M3",
+    }
+    local function keyName(key)
+        if not key then return "Unbound" end
+        if type(key) == "string" then return key end
+        return mouse[key] or key.Name
+    end
+    local function keyValue(v)
+        if v == nil or v == false then return false end
+        -- Keyboard codes occupy 1–999. Zero means no key, and 1000+ is gamepad or sensor input.
+        assert(
+            typeof(v) == "EnumItem"
+                and (
+                    mouse[v]
+                    or (
+                        v.EnumType == Enum.KeyCode
+                        and v.Value > 0
+                        and v.Value < 1000
+                        and v.Name ~= "None"
+                        and v.Name ~= "Unknown"
+                    )
+                ),
+            "Expected a key or mouse button"
+        )
+        assert(
+            v ~= Enum.KeyCode.Escape and v ~= Enum.KeyCode.Backspace and v ~= Enum.KeyCode.Delete,
+            "That key is reserved for editing"
+        )
+        return v
+    end
+    local function available(w, key, except)
+        if not key then return true end
+        if key == w.ToggleKey then return false, "That shortcut opens the window" end
+        for _, other in pairs(w.Bindings) do
+            if other ~= except and not other.Dead and other.Value == key then
+                return false, keyName(key) .. " is assigned to " .. other.Name
+            end
+        end
+        return true
+    end
+
+    function Node:AddKeybind(opt)
+        opt = options(opt)
+        local w = self.Window
+        local mode = opt.Mode or "Toggle"
+        assert(modes[mode], "Invalid binding mode")
+        assert(available(w, keyValue(opt.Default)))
+        local c = component(self, "Keybind", opt, false, keyValue)
+        c.Mode, c.DefaultMode = mode, mode
+        c.Active = mode == "Always" and not c:IsDisabled()
+        c.ActiveChanged, c.ModeChanged = signal(), signal()
+        c._retired = signal()
+        c.Capturing = false
+        w.Bindings[c.Id] = c
+        local down = false
+        local top = frame(c.Root, w.Row)
+        local mw = math.max(68, 5 * w.TextSize)
+        local title = button(c, top, w.Row, {
+            Size = dim(1, -mw - 4, 1, 0),
+            BackgroundTransparency = 1,
+        })
+        local dot =
+            frame(title, 8, { Size = offset(8, 8), Position = dim(0, 3, 0.5, -4), BackgroundTransparency = 0 })
+        round(dot, 4)
+        label(c, title, c.Name, { Size = dim(1, -18, 1, 0), Position = offset(17, 0) })
+        local cycle = button(c, top, w.Row, {
+            Text = mode,
+            Size = offset(mw, w.Row),
+            Position = dim(1, -mw, 0, 0),
+        })
+        local bottom = frame(c.Root, w.Row)
+        local keyButton = button(c, bottom, w.Row, {
+            Size = dim(1, -w.Row - 4, 1, 0),
+            TextTruncate = Enum.TextTruncate.AtEnd,
+            TextColor3 = w.Theme.Text,
+        })
+        local border = new("UIStroke", keyButton, {
+            ApplyStrokeMode = Enum.ApplyStrokeMode.Border,
+            Thickness = 1,
+            Transparency = 1,
+        })
+        local clear = button(c, bottom, w.Row, {
+            Text = "×",
+            Size = offset(w.Row, w.Row),
+            Position = dim(1, -w.Row, 0, 0),
+            TextSize = w.TextSize + 4,
+        })
+
+        local function draw(_, initial)
+            local t = w.Theme
+            keyButton.Text = c.Capturing and "Press a key…" or keyName(c.Value)
+            cycle.Text = c.Mode
+            c:Animate(dot, { BackgroundColor3 = c.Active and t.Accent or t.Disabled }, 0.16, nil, initial)
+            c:Animate(border, { Color = t.Accent, Transparency = c.Capturing and 0 or 1 }, 0.14, nil, initial)
+            c:Animate(keyButton, { TextColor3 = c.Capturing and t.Accent or t.Text }, 0.14, nil, initial)
+        end
+        c.Render = draw
+        c:Paint(draw)
+        function c:IsActive()
+            return not self.Dead and not self:IsDisabled() and self.Active
+        end
+        function c:_emitActive()
+            self.ActiveChanged:Fire(self.Active, self)
+            if not self.Dead and opt.OnActive then safe(opt.OnActive, self.Active, self) end
+        end
+        local function activate(state, silent)
+            if c.Dead then return end
+            state = not c:IsDisabled() and (c.Mode == "Always" or state)
+            if state == c.Active then return end
+            c.Active = state
+            draw()
+            if not silent then c:_emitActive() end
+        end
+        function c:Trigger(active)
+            if self.Dead or self:IsDisabled() then return false end
+            if active == nil then active = not self.Active end
+            if type(active) ~= "boolean" then return false end
+            activate(active)
+            return true
+        end
+        function c:_refreshKey()
+            if self.Dead then return end
+            if self:IsDisabled() then
+                w:CancelCapture(self)
+                down = false
+                activate(false)
+            elseif self.Mode == "Always" then
+                activate(true)
+            end
+        end
+        -- The config transaction validates the entire key map before applying any reassignments.
+        function c:_applyBinding(key, nextMode, silent)
+            if self.Dead then return false, "Binding was destroyed" end
+            if not modes[nextMode] then return false, "Invalid binding mode" end
+            local keyChanged = self.Value ~= key
+            local modeChanged = self.Mode ~= nextMode
+            w:CancelCapture(self)
+            if not (keyChanged or modeChanged) then return true end
+            local ok, err = Node.Set(self, key, true)
+            if not ok then return false, err end
+            self.Mode = nextMode
+            down = false
+            activate(false, silent)
+            if self.Dead then return true end
+            draw()
+            if not silent then
+                if modeChanged then self.ModeChanged:Fire(nextMode, self) end
+                if keyChanged then self:Emit(self:Get(), self) end
+            end
+            return true
+        end
+        function c:Set(v, silent)
+            local ok, key = pcall(keyValue, v)
+            if not ok then return false, tostring(key) end
+            local allowed, err = available(w, key, self)
+            if not allowed then return false, err end
+            return self:_applyBinding(key, self.Mode, silent)
+        end
+        function c:SetMode(v, silent)
+            return self:_applyBinding(self.Value, v, silent)
+        end
+        function c:Reset(silent)
+            local allowed, err = available(w, self.Default, self)
+            if not allowed then return false, err end
+            return self:_applyBinding(self.Default, self.DefaultMode, silent)
+        end
+        function c:Unbind()
+            return self:Set(false)
+        end
+        local capturedInput
+        function c:Bind()
+            if self.Dead or self:IsDisabled() then return false end
+            w:CancelCapture(self)
+            w:CaptureKey(self, function(input)
+                if self.Dead then return end
+                self.Capturing = false
+                draw()
+                if not input or self:IsDisabled() then return end
+                capturedInput = input
+                local key = mouse[input.UserInputType] and input.UserInputType or input.KeyCode
+                if key == Enum.KeyCode.Escape then return end
+                if key == Enum.KeyCode.Backspace or key == Enum.KeyCode.Delete then key = false end
+                local ok, err = self:Set(key)
+                if not ok then
+                    w:Notify({ Title = "Shortcut unavailable", Description = err, Type = "Warning", Duration = 3 })
+                end
+            end)
+            self.Capturing = true
+            draw()
+            return true
+        end
+        c:Click(keyButton, function(input)
+            if input and input == capturedInput then
+                capturedInput = nil
+                return
+            end
+            c:Bind()
+        end)
+        c:Click(clear, function()
+            c:Unbind()
+        end)
+        c:Click(cycle, function()
+            c:SetMode(modes[c.Mode])
+        end)
+        c:Click(title, function()
+            if c.Mode == "Toggle" then c:Trigger() end
+        end, false)
+        c:Drag(title, function(_, start)
+            if start and c.Mode == "Hold" then c:Trigger(true) end
+        end, function()
+            if c.Mode == "Hold" then activate(false) end
+        end)
+        c:Give(w:WatchKeys(function(input, began, processed)
+            if not input then
+                down = false
+                if c.Mode == "Hold" then activate(false) end
+                return
+            end
+            if not c.Value or c.Mode == "Always" then return end
+            local key = mouse[input.UserInputType] and input.UserInputType or input.KeyCode
+            if key ~= c.Value then return end
+            if began then
+                if down or processed or c:IsDisabled() then return end
+                down = true
+                activate(c.Mode == "Hold" or not c.Active)
+            else
+                down = false
+                if c.Mode == "Hold" then activate(false) end
+            end
+        end))
+        c:Give(function()
+            w.Bindings[c.Id] = nil
+            w:CancelCapture(c)
+            c._retired:Fire()
+            c._retired:Destroy()
+            c.ActiveChanged:Destroy()
+            c.ModeChanged:Destroy()
+        end)
+        return finish(c)
+    end
+
+    function Node:AddHotkey(opt)
+        opt = options(opt)
+        local source = opt.Source
+        if source then
+            assert(source.Kind == "Keybind" and not source.Dead, "Expected a live keybind")
+            opt = table.clone(opt)
+            opt.Default = source:Get()
+            opt.Source = nil
+        end
+        local c = component(self, "Hotkey", opt, false, function(v)
+            if type(v) == "string" then return v end
+            return keyValue(v)
+        end)
+        c.Persistent = false
+        local w = self.Window
+        local row = box(c, c.Root, w.Row)
+        label(c, row, c.Name, { Size = dim(0.56, -10, 1, 0), Position = offset(8, 0) })
+        local cap = label(c, row, "", {
+            Size = dim(0.44, -4, 1, -8),
+            Position = dim(0.56, 0, 0, 4),
+            TextXAlignment = Enum.TextXAlignment.Center,
+            Font = w.Bold,
+            TextColor3 = w.Theme.Text,
+            BackgroundTransparency = 0,
+        })
+        round(cap, math.max(2, w.Radius - 2))
+        local active = source and source:IsActive() or false
+        c.Render = function(_, initial)
+            cap.Text = keyName(c.Value)
+            local t = w.Theme
+            c:Animate(cap, {
+                BackgroundColor3 = active and t.Accent or t.Secondary,
+                TextColor3 = active and t.OnAccent or t.Text,
+            }, 0.15, nil, initial)
+        end
+        c:Paint(c.Render)
+        if source then
+            c:On(source.Changed, function(key)
+                c:Set(key)
+            end)
+            c:On(source.ActiveChanged, function(on)
+                active = on
+                c.Render()
+            end)
+            c:On(source._retired, function()
+                active = false
+                if not c.Dead then
+                    c:Set(false, true)
+                    c.Render()
+                end
+            end)
+        end
+        return finish(c)
+    end
+end
+
+-- Window-owned, upper-right notification stack. Only visible, timed cards need a clock.
+do
+    local textService = game:GetService("TextService")
+    local symbols = { Info = "i", Success = "✓", Warning = "!", Error = "×" }
+
+    local function measure(text, size, font, width)
+        if text == "" then return 0 end
+        local ok, bounds = pcall(function()
+            return textService:GetTextSize(text, size, font, Vector2.new(width, 100000))
+        end)
+        if ok and bounds then return math.ceil(bounds.Y) + 3 end
+        -- A conservative estimate when the font has no legacy measurement support.
+        local lines = 0
+        for line in (text .. "\n"):gmatch("(.-)\n") do
+            lines += math.max(1, math.ceil(#line * size * 0.65 / width))
+        end
+        return math.ceil(lines * size * 1.35)
+    end
+
+    local function reflow(w)
+        if w.Dead then return end
+        local screen = w.Notices.AbsoluteSize
+        local margin = math.clamp(math.floor(math.min(screen.X, screen.Y) * 0.03), 8, 18)
+        local width = math.max(1, math.min(screen.X - 2 * margin, math.max(324, w.TextSize * 24)))
+        local available = screen.Y - 2 * margin
+        local limit = math.max(1, math.floor(tonumber(w.Options.MaxNotifications) or 4))
+        local y, shown = margin, 0
+        for _, item in ipairs(w._noticeQueue) do
+            local c = item.owner
+            if c.Dead then continue end
+            local height = 0
+            if c.Root.Visible and shown < limit and available > 0 and width > 1 then
+                height = item.layout(width, available)
+                if y + height > screen.Y - margin then
+                    -- Preserve arrival order when only a small gap remains.
+                    shown = limit
+                    height = 0
+                end
+            end
+            if height > 0 then
+                if not item.closing then item.show(width, margin, y) end
+                y += height + 8
+                shown += 1
+            elseif not item.closing then
+                item.hide()
+            end
+        end
+    end
+
+    function Window:Notify(config)
+        local w, opt = self, table.clone(options(config))
+        assert(not w.Dead, "Cannot notify on a destroyed window")
+        local kind = opt.Type or "Info"
+        local duration = tonumber(opt.Duration) or 4
+        local seconds = tonumber(opt.Transition) or 0.2
+        assert(duration >= 0 and duration < math.huge, "Expected a nonnegative notification duration")
+        assert(seconds >= 0 and seconds < math.huge, "Expected a nonnegative transition length")
+        local actions = opt.Actions or {}
+        assert(type(actions) == "table", "Expected an array of notification actions")
+        for _, action in ipairs(actions) do
+            assert(type(action) == "table" and type(action.Text) == "string", "An action needs Text")
+            assert(action.Callback == nil or type(action.Callback) == "function", "Invalid action callback")
+        end
+        local theme = opt.Theme
+        if type(theme) == "string" then theme = assert(Library.Themes[theme], "Unknown notification theme") end
+        assert(theme == nil or type(theme) == "table", "Expected a notification palette or theme name")
+        local function color(t, key)
+            if theme and typeof(theme[key]) == "Color3" then return theme[key] end
+            if key == "Accent" then return (kind ~= "Info" and symbols[kind] and t[kind]) or t.Accent end
+            return t[key]
+        end
+
+        opt.Name = tostring(opt.Name or opt.Title or kind)
+        opt.Persistent, opt.SearchableComponent = false, false
+        local c = component(w, "Notification", opt, opt.Description or "", function(v)
+            assert(type(v) == "string", "Expected a notification description")
+            return v
+        end)
+        c.Title = tostring(opt.Title or c.Name)
+        local root = c.Root
+        root.AutomaticSize = Enum.AutomaticSize.None
+        root.AnchorPoint = Vector2.new(1, 0)
+        root.Size = offset(1, 1)
+        root.Parent = w.Notices
+
+        local row = math.max(w.Row, w.TextSize + 16)
+        local header, inset = row + 6, 12
+        local holder = frame(root, 0, { Size = dim(1, 0, 1, 0), Visible = false })
+        local card = new("CanvasGroup", holder, {
+            Name = "Card",
+            Active = true,
+            Size = dim(1, 0, 1, 0),
+            GroupTransparency = 1,
+        })
+        round(card, w.Radius + 3)
+        local line = new("UIStroke", card, { Transparency = 0.25, Thickness = 1 })
+        local icon = opt.Icon
+        if icon == nil then icon = symbols[kind] or "i" end
+        icon = Library.Icons[icon] or icon
+        local start = inset
+        if icon then
+            local badge = frame(card, 22, {
+                Position = offset(inset, math.floor((header - 22) / 2)),
+                Size = offset(22, 22),
+                BackgroundTransparency = 0.84,
+            })
+            round(badge, 11)
+            local id = tostring(icon)
+            if id:match("^%d+$") then id = "rbxassetid://" .. id end
+            local image = id:match("^rbxasset") or id:match("^https?://")
+            local mark = if image
+                then new("ImageLabel", badge, {
+                    Size = offset(16, 16),
+                    Position = offset(3, 3),
+                    Image = id,
+                    ScaleType = Enum.ScaleType.Fit,
+                    BackgroundTransparency = 1,
+                })
+                else label(c, badge, id, {
+                    TextColor3 = w.Theme.Text,
+                    Font = w.Bold,
+                    TextXAlignment = Enum.TextXAlignment.Center,
+                })
+            c:Paint(function(t, first)
+                local accent = color(t, "Accent")
+                c:Animate(badge, { BackgroundColor3 = accent }, nil, nil, first)
+                if not image then c:Animate(mark, { TextColor3 = accent }, nil, nil, first) end
+            end)
+            start += 30
+        end
+        local title = label(c, card, c.Title, {
+            Font = w.Bold,
+            TextColor3 = w.Theme.Text,
+            Position = offset(start, 0),
+            Size = dim(1, -start - row - 6, 0, header),
+        })
+        local close = new("TextButton", card, {
+            Name = "Dismiss",
+            Font = w.Font,
+            Text = "×",
+            TextSize = w.TextSize + 6,
+            Size = offset(row, row),
+            Position = dim(1, -row - 3, 0, 3),
+            BackgroundTransparency = 1,
+            AutoButtonColor = false,
+        })
+        local body = new("ScrollingFrame", card, {
+            Name = "Content",
+            Position = offset(inset, header),
+            BackgroundTransparency = 1,
+            BorderSizePixel = 0,
+            ScrollBarThickness = 3,
+            ScrollingDirection = Enum.ScrollingDirection.Y,
+            CanvasSize = offset(0, 0),
+            ClipsDescendants = true,
+        })
+        local desc = label(c, body, c.Value, {
+            TextColor3 = w.Theme.Muted,
+            TextWrapped = true,
+            TextTruncate = Enum.TextTruncate.None,
+            TextYAlignment = Enum.TextYAlignment.Top,
+        })
+        local progress = frame(card, 3, {
+            Name = "Remaining",
+            Position = dim(0, 0, 1, -3),
+            BackgroundTransparency = 0,
+            Visible = duration > 0,
+        })
+        local item = { owner = c, closing = false }
+        local paused, hot, busy = false, false, false
+        c:Hover(close, function(v)
+            hot = v
+            c:Animate(close, { TextColor3 = color(w.Theme, hot and "Text" or "Muted") })
+        end)
+        c:Click(close, function()
+            c:Dismiss("close")
+        end, false)
+        if opt.PauseOnHover ~= false and not w.Touch then
+            c:Hover(card, function(v)
+                paused = v
+            end)
+        end
+        c:Paint(function(t, initial)
+            c:Animate(card, { BackgroundColor3 = color(t, "Background") }, nil, nil, initial)
+            c:Animate(line, { Color = color(t, "Border") }, nil, nil, initial)
+            c:Animate(title, { TextColor3 = color(t, "Text") }, nil, nil, initial)
+            c:Animate(desc, { TextColor3 = color(t, "Muted") }, nil, nil, initial)
+            c:Animate(close, { TextColor3 = color(t, hot and "Text" or "Muted") }, nil, nil, initial)
+            c:Animate(progress, { BackgroundColor3 = color(t, "Accent") }, nil, nil, initial)
+            body.ScrollBarImageColor3 = color(t, "Border")
+        end)
+
+        local buttons = {}
+        for i, action in ipairs(actions) do
+            local b = new("TextButton", body, {
+                Name = "Action",
+                Text = action.Text,
+                Font = w.Bold,
+                TextSize = w.TextSize,
+                AutoButtonColor = false,
+                BorderSizePixel = 0,
+                TextTruncate = Enum.TextTruncate.AtEnd,
+            })
+            round(b, w.Radius)
+            local hovered = false
+            local function recolor(t, first)
+                c:Animate(b, {
+                    BackgroundColor3 = color(t, hovered and "Hover" or "Surface"),
+                    TextColor3 = color(t, "Text"),
+                }, nil, nil, first)
+            end
+            c:Paint(recolor)
+            c:Hover(b, function(v)
+                hovered = v
+                recolor(w.Theme, false)
+            end)
+            c:Click(b, function()
+                if item.closing or busy then return end
+                busy = true
+                if action.Callback then safe(action.Callback, c) end
+                busy = false
+                if action.Close ~= false and not c.Dead then c:Dismiss("action") end
+            end, true)
+            buttons[i] = b
+        end
+
+        local previousWidth, previousLimit, height
+        function item.layout(width, available)
+            if width == previousWidth and available == previousLimit then return height end
+            previousWidth, previousLimit = width, available
+            local inner = math.max(1, width - 2 * inset - 5)
+            local lines = measure(c.Value, w.TextSize, w.Font, inner)
+            desc.Size = offset(inner, lines)
+            local content = lines
+            if #buttons > 0 then
+                local columns = if inner >= 222 then math.min(#buttons, 2) else 1
+                local actionWidth = math.floor((inner - (columns - 1) * 6) / columns)
+                if lines > 0 then
+                    content += 9
+                end
+                for i, b in ipairs(buttons) do
+                    local col, y = (i - 1) % columns, math.floor((i - 1) / columns)
+                    b.Position = offset(col * (actionWidth + 6), content + y * (row + 6))
+                    b.Size = offset(actionWidth, row)
+                end
+                content += math.ceil(#buttons / columns) * (row + 6) - 6
+            end
+            local viewport = math.min(content, math.max(0, available - header - inset))
+            body.Size = offset(inner + 5, viewport)
+            body.CanvasSize = offset(0, content)
+            body.ScrollingEnabled = content > viewport
+            body.Visible = viewport > 0
+            height = math.min(available, header + viewport + (content > 0 and inset or 4))
+            root.Size = offset(width, height)
+            return height
+        end
+
+        local remaining, lastPixel, stopClock = duration, -1, nil
+        local function tickClock(dt)
+            if item.closing or c.Dead then return false end
+            if paused or busy then return end
+            remaining = math.max(0, remaining - dt)
+            local pixel = math.floor(previousWidth * remaining / duration)
+            if pixel ~= lastPixel then
+                progress.Size = offset(pixel, 3)
+                lastPixel = pixel
+            end
+            if remaining <= 0 then
+                stopClock = nil
+                c:Dismiss("timeout")
+                return false
+            end
+            return true
+        end
+        function item.hide()
+            holder.Visible = false
+            item.target = nil
+            paused = false
+            if stopClock then
+                stopClock()
+                stopClock = nil
+            end
+        end
+        function item.show(width, margin, y)
+            if not holder.Visible then
+                root.Position = dim(1, width + margin, 0, y)
+                holder.Visible = true
+                c:Animate(card, { GroupTransparency = 0 }, seconds, opt.Easing)
+                if duration > 0 then stopClock = c:Every(tickClock) end
+            end
+            local target = dim(1, -margin, 0, y)
+            if item.target ~= target then
+                item.target = target
+                c:Animate(root, { Position = target }, seconds, opt.Easing)
+            end
+        end
+
+        function c:SetTitle(text)
+            if self.Dead then return end
+            self.Title = tostring(text)
+            title.Text = self.Title
+        end
+        function c:Dismiss(reason)
+            if self.Dead or item.closing then return end
+            item.closing = true
+            if stopClock then
+                stopClock()
+                stopClock = nil
+            end
+            local speed = w.AnimationSpeed or 1
+            if holder.Visible and seconds > 0 and speed > 0 and not w.ReduceMotion then
+                self:Animate(
+                    root,
+                    { Position = dim(1, previousWidth + 8, 0, root.Position.Y.Offset) },
+                    seconds,
+                    opt.Easing
+                )
+                self:Animate(card, { GroupTransparency = 1 }, seconds, opt.Easing)
+                self:After(seconds / speed, function()
+                    self:Destroy()
+                end)
+            else
+                self:Destroy()
+            end
+            if opt.OnDismiss then safe(opt.OnDismiss, reason or "manual", self) end
+        end
+
+        if not w._noticeQueue then
+            w._noticeQueue = {}
+            w:On(w.Notices:GetPropertyChangedSignal("AbsoluteSize"), function()
+                reflow(w)
+            end)
+        end
+        table.insert(w._noticeQueue, item)
+        c:Give(function()
+            local index = table.find(w._noticeQueue, item)
+            if index then table.remove(w._noticeQueue, index) end
+            reflow(w)
+        end)
+        c:On(root:GetPropertyChangedSignal("Visible"), function()
+            reflow(w)
+        end)
+        c.Render = function(value)
+            desc.Text = value
+            previousLimit = nil
+            reflow(w)
+        end
+        return finish(c)
+    end
+
+    function Library:Notify(opt)
+        for i = #Library.Windows, 1, -1 do
+            local w = Library.Windows[i]
+            if not w.Dead then return w:Notify(opt) end
+        end
+        return nil, "Create a window before sending notifications"
+    end
+end
+
+-- Versioned, data-only settings. No filesystem or network privileges are required.
+do
+    local version, maxBytes = 1, 1024 * 1024
+    local function bounded(x, lo, hi)
+        assert(type(x) == "number" and x >= lo and x <= hi, "Number outside supported range")
+        return x
+    end
+
+    -- A single traversal handles scalar values, dense lists, dictionaries and typed values.
+    local function convert(v: any, decoding: boolean, depth: number): any
+        assert(depth <= 16, "Config is nested too deeply")
+        local kind = typeof(v)
+        if kind == "number" then
+            assert(math.abs(v) < math.huge, "Non-finite value in config")
+            return v
+        elseif kind == "string" or kind == "boolean" then
+            return v
+        elseif not decoding and kind == "Color3" then
+            return { __lumen = "Color3", r = v.R, g = v.G, b = v.B }
+        elseif not decoding and kind == "EnumItem" then
+            assert(v.EnumType == Enum.KeyCode or v.EnumType == Enum.UserInputType, "Unsupported enum")
+            return { __lumen = v.EnumType == Enum.KeyCode and "KeyCode" or "UserInputType", name = v.Name }
+        end
+        assert(kind == "table", "Unsupported config value of type " .. kind)
+        if v.__lumen ~= nil then
+            assert(decoding, "The key __lumen is reserved")
+            if v.__lumen == "Color3" then
+                return Color3.new(bounded(v.r, 0, 1), bounded(v.g, 0, 1), bounded(v.b, 0, 1))
+            end
+            assert(v.__lumen == "KeyCode" or v.__lumen == "UserInputType", "Unexpected enum")
+            local enum = v.__lumen == "KeyCode" and Enum.KeyCode or Enum.UserInputType
+            assert(type(v.name) == "string", "Missing enum name")
+            local item = enum[v.name]
+            assert(typeof(item) == "EnumItem" and item.EnumType == enum, "Invalid enum item")
+            return item
+        end
+        local out, numbers, strings = {}, 0, 0
+        for k, item in pairs(v) do
+            if type(k) == "string" then
+                strings += 1
+            else
+                assert(type(k) == "number" and k > 0 and k % 1 == 0, "Invalid array index")
+                numbers += 1
+            end
+            out[k] = convert(item, decoding, depth + 1)
+        end
+        assert(numbers == 0 or (strings == 0 and numbers == #out), "Expected a list or dictionary")
+        return out
+    end
+
+    local function record(c, defaults)
+        local value = c.Value
+        if defaults then value = c.Default end
+        local data = { kind = c.Kind, value = convert(value, false, 0) }
+        if c.Kind == "Keybind" then
+            data.mode = defaults and c.DefaultMode or c.Mode
+        elseif c.Kind == "Colorpicker" then
+            data.transparency, data.rainbow = c.Transparency, c.Rainbow
+            if defaults then
+                data.transparency, data.rainbow = c.DefaultTransparency, c.DefaultRainbow
+            end
+        end
+        return data
+    end
+    local function snapshot(w, defaults)
+        assert(not w.Dead, "Window was destroyed")
+        local values = {}
+        for id, c in pairs(w.Components) do
+            if c.Persistent and not c.Dead then values[id] = record(c, defaults) end
+        end
+        return {
+            version = version,
+            values = values,
+            theme = defaults and w.InitialTheme or w.ThemeName,
+            shimmer = copy(defaults and w.InitialShimmer or w.Shimmer),
+        }
+    end
+    local function validateShimmer(s)
+        assert(
+            type(s) == "table" and type(s.Enabled) == "boolean" and type(s.Loop) == "boolean",
+            "Invalid shimmer settings"
+        )
+        return {
+            Enabled = s.Enabled,
+            Loop = s.Loop,
+            Speed = bounded(s.Speed, 0.05, 8),
+            Intensity = bounded(s.Intensity, 0, 1),
+            Direction = bounded(s.Direction, 0, 360),
+        }
+    end
+    local function prepare(w, data)
+        assert(type(data) == "table" and data.version == version, "Unsupported config version")
+        assert(type(data.values) == "table", "Expected component values")
+        assert(type(data.theme) == "string" and Library.Themes[data.theme], "Unknown theme")
+        local shimmer = validateShimmer(data.shimmer)
+        local ids, plan, pendingKeys = {}, {}, {}
+        for id in pairs(data.values) do
+            assert(type(id) == "string", "Expected a component ID")
+            table.insert(ids, id)
+        end
+        table.sort(ids)
+        for _, id in ipairs(ids) do
+            local c, item = w.Components[id], data.values[id]
+            assert(c and not c.Dead and c.Persistent, "Unknown or excluded component " .. id)
+            assert(type(item) == "table" and item.kind == c.Kind, "Unexpected component type for " .. id)
+            local value = convert(item.value, true, 0)
+            local canonical = c:_normalize(value)
+            assert(same(value, canonical), "Noncanonical value for " .. id)
+            local change = {
+                node = c,
+                value = canonical,
+                old = c:Get(),
+                oldMode = c.Mode,
+                oldActive = c.Active,
+                oldAlpha = c.Transparency,
+                oldRainbow = c.Rainbow,
+            }
+            if c.Kind == "Keybind" then
+                assert(item.mode == "Hold" or item.mode == "Toggle" or item.mode == "Always", "Invalid key mode")
+                change.mode = item.mode
+                pendingKeys[c] = canonical
+            elseif c.Kind == "Colorpicker" then
+                change.alpha = bounded(item.transparency, 0, 1)
+                assert(type(item.rainbow) == "boolean", "Invalid rainbow flag")
+                change.rainbow = item.rainbow
+            end
+            table.insert(plan, change)
+        end
+        -- Reserve the final key map, so A ⇄ B swaps work regardless of application order.
+        local used = {}
+        if w.ToggleKey then used[w.ToggleKey] = true end
+        for _, c in pairs(w.Bindings) do
+            local key = pendingKeys[c]
+            if key == nil then key = c.Value end
+            if key then
+                assert(not used[key], "Shortcut conflict at " .. c.Id)
+                used[key] = true
+            end
+        end
+        return plan, shimmer
+    end
+    local function apply(change, rollback)
+        local c = change.node
+        local value, mode, alpha, rainbow = change.value, change.mode, change.alpha, change.rainbow
+        if rollback then
+            value, mode, alpha, rainbow = change.old, change.oldMode, change.oldAlpha, change.oldRainbow
+        end
+        if c.Kind == "Keybind" then
+            assert(c:_applyBinding(value, mode, true))
+            if rollback and c.Active ~= change.oldActive then
+                c.Active = change.oldActive
+                c.Render(c.Value, true)
+            end
+        else
+            assert(c:Set(value, true))
+            if c.Kind == "Colorpicker" then
+                assert(c:SetTransparency(alpha, true))
+                assert(c:SetRainbow(rainbow, true))
+            end
+        end
+    end
+    local function notify(change)
+        local c = change.node
+        if c.Dead then return end
+        local changed = not same(change.old, c.Value)
+        if c.Kind == "Keybind" then
+            if change.oldMode ~= c.Mode then c.ModeChanged:Fire(c.Mode, c) end
+            if not c.Dead and change.oldActive ~= c.Active then c:_emitActive() end
+        elseif c.Kind == "Colorpicker" then
+            changed = changed or change.oldAlpha ~= c.Transparency or change.oldRainbow ~= c.Rainbow
+        end
+        if changed and not c.Dead then c:Emit(c:Get(), c) end
+    end
+    local function transaction(w, data)
+        local plan, shimmer = prepare(w, data)
+        local oldTheme, oldShimmer = w.ThemeName, copy(w.Shimmer)
+        local last = 0
+        local ok, err = pcall(function()
+            for i, change in ipairs(plan) do
+                last = i
+                apply(change, false)
+            end
+            if w.ThemeName ~= data.theme then assert(w:SetTheme(data.theme)) end
+            if not same(w.Shimmer, shimmer) then assert(w:SetShimmer(shimmer)) end
+        end)
+        if not ok then
+            for i = last, 1, -1 do
+                safe(apply, plan[i], true)
+            end
+            if w.ThemeName ~= oldTheme then safe(w.SetTheme, w, oldTheme) end
+            if not same(w.Shimmer, oldShimmer) then safe(w.SetShimmer, w, oldShimmer) end
+            error(err, 0)
+        end
+        -- Listeners can inspect all committed controls, including their siblings.
+        for _, change in ipairs(plan) do
+            notify(change)
+        end
+    end
+    local function restore(w, json, defaults)
+        if w.Dead then return false, "Window was destroyed" end
+        if w._restoring then return false, "A config is already being applied" end
+        w._restoring = true
+        local ok, err = pcall(function()
+            if defaults then
+                transaction(w, snapshot(w, true))
+            else
+                assert(type(json) == "string" and #json > 0 and #json <= maxBytes, "Expected up to 1 MiB of JSON")
+                transaction(w, Http:JSONDecode(json))
+            end
+        end)
+        w._restoring = nil
+        if ok then return true end
+        return false, tostring(err)
+    end
+    function Window:ExportConfig()
+        local ok, json = pcall(function()
+            local data = Http:JSONEncode(snapshot(self, false))
+            assert(#data <= maxBytes, "Config exceeds 1 MiB")
+            return data
+        end)
+        if not ok then return nil, tostring(json) end
+        return json
+    end
+    function Window:ImportConfig(json)
+        return restore(self, json, false)
+    end
+    function Window:ResetConfig()
+        return restore(self, nil, true)
+    end
+    local function checkName(name)
+        return type(name) == "string" and #name <= 64 and name:match("^[%w_%-][%w_ %-]*$")
+    end
+    function Window:SaveConfig(name)
+        if not checkName(name) then return false, "Invalid profile name" end
+        local json, err = self:ExportConfig()
+        if not json then return false, err end
+        local storage = self.Options.Storage
+        if storage then
+            local ok, result, detail = pcall(function()
+                return storage:Write(name, json)
+            end)
+            if not ok then return false, tostring(result) end
+            if not result then return false, tostring(detail or "Could not write profile") end
+        else
+            self._profiles = self._profiles or {}
+            self._profiles[name] = json
+        end
+        return true
+    end
+    function Window:LoadConfig(name)
+        if self.Dead then return false, "Window was destroyed" end
+        if not checkName(name) then return false, "Invalid profile name" end
+        local storage = self.Options.Storage
+        local json
+        if storage then
+            local ok, result, detail = pcall(function()
+                return storage:Read(name)
+            end)
+            if not ok then return false, tostring(result) end
+            if not result then return false, tostring(detail or "Profile not found") end
+            json = result
+        else
+            json = self._profiles and self._profiles[name]
+            if not json then return false, "Profile not found" end
+        end
+        return self:ImportConfig(json)
+    end
+end
+
+-- Style changes flow back into each editor, including dynamically registered presets.
+function Node:AddThemeEditor(raw)
+    local opt, w = options(raw), self.Window
+    local c = component(self, "ThemeEditor", merge({ Name = "Appearance" }, opt), w.ThemeName, function(name)
+        assert(Library.Themes[name], "Unknown theme")
+        return name
+    end)
+    c.Persistent = false
+    local top = frame(c.Root, w.Row)
+    label(c, top, c.Name, { Font = w.Bold, Size = dim(0.58, 0, 1, 0) })
+    local selected = label(
+        c,
+        top,
+        "",
+        {
+            Size = dim(0.42, 0, 1, 0),
+            Position = dim(0.58, 0, 0, 0),
+            TextXAlignment = Enum.TextXAlignment.Right,
+            TextColor3 = w.Theme.Accent,
+            Font = w.Bold,
+        }
+    )
+    bind(c, selected, "TextColor3", "Accent")
+    local palette = frame(c.Root, w.Row)
+    local swatches, choices
+    local function mark(name, initial)
+        selected.Text = name
+        for option, ring in pairs(choices) do
+            swatches:Animate(ring, { Transparency = name == option and 0 or 1 }, nil, nil, initial)
+        end
+    end
+    local function rebuild()
+        if swatches then swatches:Destroy() end
+        swatches = c:ChildScope()
+        choices = {}
+        local across = w.Touch and 4 or 5
+        local count = #Library.ThemeNames
+        local gap = 6
+        palette.Size = dim(1, 0, 0, math.ceil(count / across) * (w.Row + gap) - gap)
+        for i, name in ipairs(Library.ThemeNames) do
+            local index = (i - 1) % across
+            local row = math.floor((i - 1) / across)
+            local swatch = swatches:Give(button(swatches, palette, w.Row, {
+                Name = name,
+                BackgroundColor3 = Library.Themes[name].Accent,
+                Size = dim(1 / across, -gap, 1 / math.ceil(count / across), -gap + gap / math.ceil(count / across)),
+                Position = dim(index / across, 3, 0, row * (w.Row + gap)),
+                Text = "",
+            }))
+            local ring = stroke(swatches, swatch, "Text")
+            ring.Thickness = 2
+            choices[name] = ring
+            swatches:Click(swatch, function()
+                c:Set(name)
+            end, true)
+            swatches:Hover(swatch, function(on)
+                selected.Text = on and name or c.Value
+                swatches:Animate(swatch, { BackgroundTransparency = on and 0.18 or 0 })
+            end)
+        end
+        mark(c.Value, true)
+    end
+    rebuild()
+    c:On(w.ThemesChanged, rebuild)
+    local mirrors = {}
+    local function add(key, kind, settings)
+        settings.Persistent = false
+        settings.Default = w.Shimmer[key]
+        settings.Callback = function(value)
+            w:SetShimmer({ [key] = value })
+        end
+        mirrors[key] = c:Add(kind, settings)
+    end
+    add("Enabled", "Toggle", { Name = "Shimmer", Style = "Fill" })
+    add("Speed", "Slider", { Name = "Speed", Min = 0.05, Max = 8, Step = 0.01, Editable = true })
+    add("Intensity", "Slider", { Name = "Intensity", Min = 0, Max = 1, Step = 0.01 })
+    add("Direction", "Slider", { Name = "Angle", Min = 0, Max = 360, Step = 1, Suffix = "°" })
+    add("Loop", "Toggle", { Name = "Repeat", Style = "Check" })
+    c.Controls = mirrors
+    c.Render = function(name, initial)
+        if w.ThemeName ~= name then assert(w:SetTheme(name)) end
+        mark(name, initial)
+    end
+    c:On(w.StyleChanged, function(name, style)
+        if name ~= c.Value then c:Set(name) end
+        for k, item in pairs(mirrors) do
+            item:Set(style[k], true)
+        end
+    end)
+    if not w._editor or w._editor.Dead then w._editor = c end
+    c:Give(function()
+        if w._editor == c then w._editor = nil end
+    end)
+    return finish(c)
+end
+function Window:ShowThemeEditor()
+    if not self._editor or self._editor.Dead then
+        for _, c in pairs(self.Components) do
+            if c.Kind == "ThemeEditor" and c.Visible and not c.Dead then
+                self._editor = c
+                break
+            end
+        end
+    end
+    if not self._editor or self._editor.Dead then
+        local p = self:AddPanel({ Name = "Theme editor", Width = 276, Height = 450 })
+        self._editor = p:AddThemeEditor()
+    end
+    self:Focus(self._editor)
+    return self._editor
+end
+
+Node.AddSeparator = Node.AddDivider
+Node.AddSwitch = Node.AddToggle
+Node.AddProgressBar = Node.AddProgress
+Node.AddColorPicker = Node.AddColorpicker
+Window.AddFloatingPanel = Window.AddPanel
+return Library
